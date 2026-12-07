@@ -60,11 +60,11 @@ try {
 
 
 // ====== เก็บออเดอร์ลงไฟล์ ======
-const DB = 'orders.json';
+const DB = path.join(__dirname, 'orders.json');
 const loadOrders = () => { try { return JSON.parse(fs.readFileSync(DB, 'utf8')); } catch { return []; } };
 const saveOrders = (o) => fs.writeFileSync(DB, JSON.stringify(o, null, 2));
 // ====== ตัวนับเลขห้อง "ติดต่อแอดมิน" ======
-const CNT = 'counter.json';
+const CNT = path.join(__dirname, 'counter.json');
 const loadCounter = () => { try { return JSON.parse(fs.readFileSync(CNT, 'utf8')).admin || 0; } catch { return 0; } };
 const saveCounter = (n) => fs.writeFileSync(CNT, JSON.stringify({ admin: n }));
 
@@ -289,22 +289,25 @@ async function completePayment(channel, order, by) {
   await sendLog(`✅ ออเดอร์ #${order.id} (${label}) ของ <@${order.userId}> ยืนยันชำระเงิน (${by})`);
 }
 
-// ลูกค้าแนบรูปในห้องออเดอร์ -> บอทถามให้กดยืนยัน
+// ลูกค้าแนบรูปในห้องออเดอร์ -> บอทถามให้กดยืนยัน (มี log [slip] ไว้ debug)
 client.on('messageCreate', async (m) => {
   try {
     if (m.author.bot || !m.guild) return;
     const topic = m.channel.topic;
-    if (!topic?.startsWith('ticket:order:') || topic.split(':')[2] !== m.author.id) return;
+    if (!topic?.startsWith('ticket:order:')) return;
+    console.log('[slip] msg', m.channel.id, 'topic=', topic, 'author=', m.author.id, 'files=', m.attachments.size);
+    if (topic.split(':')[2] !== m.author.id) return console.log('[slip] ไม่ใช่เจ้าของห้อง');
     const img = m.attachments.find((a) => a.contentType?.startsWith('image/'));
-    if (!img) return;
+    if (!img) return console.log('[slip] ไม่มีรูป', [...m.attachments.values()].map((a) => a.contentType));
     const order = findOrderByChannel(m.channel.id);
-    if (!order || PAID.includes(order.status)) return;
+    if (!order) return console.log('[slip] หา order ไม่เจอ');
+    if (PAID.includes(order.status)) return console.log('[slip] ออเดอร์จ่ายแล้ว', order.status);
     updateOrder(order.id, { slipUrl: img.url });
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('slip_confirm').setLabel('ยืนยันส่งสลิป').setEmoji('🧾').setStyle(ButtonStyle.Success),
     );
     await m.reply({ content: 'ได้รับรูปแล้ว ตรวจให้แน่ใจว่าเป็นสลิปที่ถูกต้อง แล้วกดปุ่มด้านล่างเพื่อยืนยัน', components: [row] });
-  } catch (err) { console.error(err); }
+  } catch (err) { console.error('[slip] error', err); }
 });
 
 client.on('interactionCreate', async (i) => {
