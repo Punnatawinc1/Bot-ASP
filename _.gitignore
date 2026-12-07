@@ -1,0 +1,10 @@
+.env
+node_modules/
+.npm/
+orders.json
+counter.json
+files/
+delivery.json
+qr.jpg
+qr.png
+qr.jpeg

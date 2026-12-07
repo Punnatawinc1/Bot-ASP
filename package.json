@@ -1,0 +1,12 @@
+{
+  "name": "asp-shop-bot",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "dependencies": {
+    "discord.js": "^14.19.0",
+    "dotenv": "^16.4.5",
+    "promptpay-qr": "^0.5.0",
+    "qrcode": "^1.5.0"
+  }
+}
