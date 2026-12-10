@@ -27,10 +27,13 @@ const { TOKEN, GUILD_ID, PANEL_CHANNEL_ID, CATEGORY_ID, STAFF_ROLE_ID,
 // ห้องที่รวมวิธีใช้งานเบื้องต้นและวิธีแก้ปัญหา (บอทแนบลิงก์ห้องนี้ให้ลูกค้าตอนส่งคีย์) เปลี่ยนได้ด้วยตัวแปร GUIDE_CHANNEL_ID
 const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
 const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
+const DATA_DIR = process.env.DATA_DIR
+  || (process.platform === 'linux' && fs.existsSync('/app/data') ? '/app/data' : __dirname);
+const dataPath = (name) => path.join(DATA_DIR, name);
 const LOGO_PATH = path.join(__dirname, 'logo.png');
 const HAS_LOGO = fs.existsSync(LOGO_PATH);
-const findQrFile = () => ['qr.png', 'qr.jpg', 'qr.jpeg']
-  .map((f) => path.join(__dirname, f))
+const findQrFile = () => [DATA_DIR, __dirname]
+  .flatMap((dir) => ['qr.png', 'qr.jpg', 'qr.jpeg'].map((f) => path.join(dir, f)))
   .find((p) => fs.existsSync(p));
 
 // ====== ตั้งค่าร้าน แก้ตรงนี้ ======
@@ -60,8 +63,8 @@ const PRODUCTS = [
 // รูปแบบ: { "ชื่อ id สินค้า": { "type": "link", "url": "..." } หรือ { "type": "file", "path": "files/xxx.zip" } }
 let DELIVERY = {};
 try {
-  const deliveryPath = path.join(__dirname, 'delivery.json');
-  if (fs.existsSync(deliveryPath)) {
+  const deliveryPath = [dataPath('delivery.json'), path.join(__dirname, 'delivery.json')].find((p) => fs.existsSync(p));
+  if (deliveryPath) {
     DELIVERY = JSON.parse(fs.readFileSync(deliveryPath, 'utf8'));
   } else if (process.env.DELIVERY_JSON?.trim()) {
     DELIVERY = JSON.parse(process.env.DELIVERY_JSON);
@@ -72,14 +75,14 @@ try {
 
 
 // ====== เก็บออเดอร์ลงไฟล์ ======
-const DB = path.join(__dirname, 'orders.json');
+const DB = dataPath('orders.json');
 const loadOrders = () => { try { return JSON.parse(fs.readFileSync(DB, 'utf8')); } catch { return []; } };
 const saveOrders = (o) => {
   fs.writeFileSync(DB, JSON.stringify(o, null, 2));
   scheduleDbSync();
 };
 // ====== ตัวนับเลขห้อง "ติดต่อแอดมิน" และสถานะรายงานยอดขาย ======
-const CNT = path.join(__dirname, 'counter.json');
+const CNT = dataPath('counter.json');
 const loadMeta = () => { try { return JSON.parse(fs.readFileSync(CNT, 'utf8')); } catch { return {}; } };
 const saveMeta = (patch) => {
   const data = { ...loadMeta(), ...patch };
@@ -269,8 +272,8 @@ const PAID = ['paid', 'delivered', 'done'];
 const COMPLETED_STATUSES = ['delivered', 'done'];
 const LEGACY_PRICES = { 'Pet Farm Aqua': 229 };
 const BKK_OFFSET_MS = 7 * 60 * 60 * 1000;
-const BACKUP_DIR = path.join(__dirname, 'backups');
-const TRANSCRIPT_DIR = path.join(__dirname, 'transcripts');
+const BACKUP_DIR = dataPath('backups');
+const TRANSCRIPT_DIR = dataPath('transcripts');
 const MAX_BACKUPS = 14;
 const closingChannels = new Set();
 
@@ -867,8 +870,8 @@ async function deliverProduct(channel, userId, product) {
     return { ok: true };
   }
   if (d.type === 'file') {
-    const full = path.join(__dirname, d.path);
-    if (!fs.existsSync(full)) return { ok: false, reason: `ไม่พบไฟล์ ${d.path} บนเซิร์ฟเวอร์` };
+    const full = [dataPath(d.path), path.join(__dirname, d.path)].find((p) => fs.existsSync(p));
+    if (!full) return { ok: false, reason: `ไม่พบไฟล์ ${d.path} บนเซิร์ฟเวอร์` };
     const limit = channel.guild.maximumUploadLimit ?? 10 * 1024 * 1024;
     if (fs.statSync(full).size > limit) return { ok: false, reason: 'ไฟล์ใหญ่เกินขีดจำกัดของ Discord ให้ส่งเป็นลิงก์แทน' };
     await channel.send({
