@@ -236,8 +236,25 @@ function buildAdminPanel() {
         value: (stockLines || 'ไม่มีสินค้าในระบบ').slice(0, 1024),
       },
     )
-    .setFooter({ text: 'กดปุ่มด้านล่างเพื่อสลับโหมด • เติมคีย์ด้วย /stock add' })
+    .setFooter({ text: 'กดปุ่มด้านล่างเพื่อสลับโหมดหรือเติมคีย์' })
     .setTimestamp();
+}
+
+function buildStockAddModal(productId, label) {
+  return new ModalBuilder()
+    .setCustomId(`stock_add_modal:${productId}`)
+    .setTitle(`เพิ่มคีย์: ${label}`.slice(0, 45))
+    .addComponents(
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId('keys')
+          .setLabel('วางคีย์ (1 คีย์ ต่อ 1 บรรทัด)')
+          .setPlaceholder('KEY-XXXX-1\nKEY-XXXX-2')
+          .setStyle(TextInputStyle.Paragraph)
+          .setMaxLength(4000)
+          .setRequired(true),
+      ),
+    );
 }
 
 const adminControlRow = () => {
@@ -248,6 +265,11 @@ const adminControlRow = () => {
       .setLabel(auto ? 'ปิดโหมด Auto' : 'เปิดโหมด Auto')
       .setEmoji(auto ? '🛑' : '🤖')
       .setStyle(auto ? ButtonStyle.Danger : ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId('admin_add_stock')
+      .setLabel('เติมคีย์')
+      .setEmoji('➕')
+      .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId('admin_refresh_panel')
       .setLabel('รีเฟรชสถานะ')
@@ -1214,21 +1236,7 @@ client.on('interactionCreate', async (i) => {
       const product = PRODUCTS.find((p) => p.id === productId);
       const label = product?.label ?? productId;
       if (sub === 'add') {
-        const modal = new ModalBuilder()
-          .setCustomId(`stock_add_modal:${productId}`)
-          .setTitle(`เพิ่มคีย์: ${label}`.slice(0, 45))
-          .addComponents(
-            new ActionRowBuilder().addComponents(
-              new TextInputBuilder()
-                .setCustomId('keys')
-                .setLabel('วางคีย์ (1 คีย์ ต่อ 1 บรรทัด)')
-                .setPlaceholder('KEY-XXXX-1\nKEY-XXXX-2')
-                .setStyle(TextInputStyle.Paragraph)
-                .setMaxLength(4000)
-                .setRequired(true),
-            ),
-          );
-        return i.showModal(modal);
+        return i.showModal(buildStockAddModal(productId, label));
       }
       if (sub === 'clear') {
         const removed = clearKeys(productId);
@@ -1517,6 +1525,27 @@ client.on('interactionCreate', async (i) => {
           });
         }
 
+        case 'admin_add_stock': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          const keys = loadKeys();
+          const menu = new StringSelectMenuBuilder()
+            .setCustomId('stock_add_select')
+            .setPlaceholder('เลือกสินค้าที่ต้องการเติมคีย์')
+            .addOptions(PRODUCTS.slice(0, 25).map((p) => {
+              const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
+              return {
+                label: p.label,
+                value: p.id,
+                description: `คงเหลือ ${count} คีย์`,
+              };
+            }));
+          return i.reply({
+            content: 'เลือกสินค้าที่ต้องการเติมคีย์ 👇 (เห็นเฉพาะคุณ)',
+            components: [new ActionRowBuilder().addComponents(menu)],
+            ephemeral: true,
+          });
+        }
+
         case 'admin_refresh_panel': {
           if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
           return i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
@@ -1597,6 +1626,15 @@ client.on('interactionCreate', async (i) => {
         .setTimestamp();
       const r = await createTicket(i, 'support', embed, false);
       return i.editReply(r.existing ? `คุณมีห้องที่เปิดอยู่แล้ว: ${r.existing}` : `รับเรื่องแล้ว: ${r.channel} ✅`);
+    }
+
+    // แอดมินเลือกสินค้าจากปุ่มเติมคีย์ -> เปิดฟอร์มวางคีย์
+    if (i.isStringSelectMenu() && i.customId === 'stock_add_select') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const productId = i.values[0];
+      const product = PRODUCTS.find((p) => p.id === productId);
+      const label = product?.label ?? productId;
+      return i.showModal(buildStockAddModal(productId, label));
     }
 
     // แอดมินเลือกสินค้าที่จะส่ง -> บอทส่งไฟล์/ลิงก์ให้ลูกค้า (เฉพาะทีมงาน)
