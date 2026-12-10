@@ -60,7 +60,12 @@ const PRODUCTS = [
 // รูปแบบ: { "ชื่อ id สินค้า": { "type": "link", "url": "..." } หรือ { "type": "file", "path": "files/xxx.zip" } }
 let DELIVERY = {};
 try {
-  DELIVERY = JSON.parse(fs.readFileSync(path.join(__dirname, 'delivery.json'), 'utf8'));
+  const deliveryPath = path.join(__dirname, 'delivery.json');
+  if (fs.existsSync(deliveryPath)) {
+    DELIVERY = JSON.parse(fs.readFileSync(deliveryPath, 'utf8'));
+  } else if (process.env.DELIVERY_JSON?.trim()) {
+    DELIVERY = JSON.parse(process.env.DELIVERY_JSON);
+  }
 } catch (err) {
   console.warn('ไม่พบหรืออ่าน delivery.json ไม่ได้ สินค้าจะต้องส่งเอง:', err.message);
 }
@@ -69,13 +74,17 @@ try {
 // ====== เก็บออเดอร์ลงไฟล์ ======
 const DB = path.join(__dirname, 'orders.json');
 const loadOrders = () => { try { return JSON.parse(fs.readFileSync(DB, 'utf8')); } catch { return []; } };
-const saveOrders = (o) => fs.writeFileSync(DB, JSON.stringify(o, null, 2));
+const saveOrders = (o) => {
+  fs.writeFileSync(DB, JSON.stringify(o, null, 2));
+  scheduleDbSync();
+};
 // ====== ตัวนับเลขห้อง "ติดต่อแอดมิน" และสถานะรายงานยอดขาย ======
 const CNT = path.join(__dirname, 'counter.json');
 const loadMeta = () => { try { return JSON.parse(fs.readFileSync(CNT, 'utf8')); } catch { return {}; } };
 const saveMeta = (patch) => {
   const data = { ...loadMeta(), ...patch };
   fs.writeFileSync(CNT, JSON.stringify(data));
+  scheduleDbSync();
   return data;
 };
 const loadCounter = () => loadMeta().admin || 0;
@@ -146,7 +155,19 @@ async function onReady() {
           { name: 'month', description: 'ระบุเดือน เช่น 2026-12 หรือ 12/2026', type: 3, required: false },
         ],
       },
+      {
+        name: 'recover',
+        description: 'กู้คืนออเดอร์จากห้อง Log หรือจากไฟล์ orders.json (เฉพาะทีมงาน)',
+        options: [
+          { name: 'file', description: 'แนบไฟล์ orders.json ที่ต้องการนำเข้ารวม (ไม่บังคับ)', type: 11, required: false },
+        ],
+      },
     ]);
+    await syncDbFromDiscord().catch(console.error);
+    if (loadOrders().length === 0) {
+      const recovered = await recoverOrdersFromLogChannel().catch((e) => { console.error('auto recover error:', e); return 0; });
+      if (recovered > 0) console.log(`กู้คืนออเดอร์อัตโนมัติจาก Log: ${recovered} รายการ`);
+    }
     if (PANEL_CHANNEL_ID) {
       const ch = await client.channels.fetch(PANEL_CHANNEL_ID).catch(() => null);
       if (ch) await postPanel(ch).catch(console.error);
@@ -521,6 +542,246 @@ async function saveChannelTranscript(channel, closedBy) {
   return filePath;
 }
 
+// ====== ซิงค์ฐานข้อมูลบน Discord (ป้องกันข้อมูลหายเมื่อโฮสต์รีเซ็ตไฟล์) ======
+const DB_SYNC_TAG = '[ASP_DB_SYNC]';
+const STATUS_RANK = { cancelled: -1, pending: 0, review: 1, paid: 2, delivered: 3, done: 4 };
+let syncTimer = null;
+
+function resolveProductId(nameOrId) {
+  const s = (nameOrId || '').trim();
+  return PRODUCTS.find((p) => p.id === s || p.label === s)?.id ?? s;
+}
+
+function mergeOrders(baseOrders, incomingOrders) {
+  const map = new Map();
+  for (const o of baseOrders) {
+    if (o?.id) map.set(o.id, { ...o });
+  }
+  for (const inc of incomingOrders) {
+    if (!inc?.id) continue;
+    const cur = map.get(inc.id);
+    if (!cur) {
+      map.set(inc.id, { ...inc });
+      continue;
+    }
+    const curRank = STATUS_RANK[cur.status] ?? 0;
+    const incRank = STATUS_RANK[inc.status] ?? 0;
+    const merged = {
+      ...inc,
+      ...cur,
+      status: incRank > curRank ? inc.status : cur.status,
+      price: cur.price ?? inc.price,
+      deliveredAt: cur.deliveredAt ?? inc.deliveredAt,
+      keySentAt: cur.keySentAt ?? inc.keySentAt,
+      keySentBy: cur.keySentBy ?? inc.keySentBy,
+      slipUrl: cur.slipUrl ?? inc.slipUrl,
+      slipRef: cur.slipRef ?? inc.slipRef,
+      channelId: cur.channelId ?? inc.channelId,
+      messageId: cur.messageId ?? inc.messageId,
+      createdAt: cur.createdAt && inc.createdAt
+        ? (new Date(cur.createdAt) <= new Date(inc.createdAt) ? cur.createdAt : inc.createdAt)
+        : (cur.createdAt || inc.createdAt),
+    };
+    map.set(inc.id, merged);
+  }
+  return [...map.values()].sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+}
+
+function scheduleDbSync() {
+  if (!LOG_CHANNEL_ID || !client.isReady()) return;
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncDbToDiscord().catch((e) => console.error('db sync error:', e)); }, 2000);
+}
+
+async function findDbSyncMessage(ch) {
+  const pinned = await ch.messages.fetchPinned().catch(() => null);
+  const inPinned = pinned?.find((m) => m.author.id === client.user.id && m.content?.startsWith(DB_SYNC_TAG));
+  if (inPinned) return inPinned;
+  const recent = await ch.messages.fetch({ limit: 50 }).catch(() => null);
+  return recent?.find((m) => m.author.id === client.user.id && m.content?.startsWith(DB_SYNC_TAG)) ?? null;
+}
+
+async function syncDbToDiscord() {
+  if (!LOG_CHANNEL_ID) return false;
+  const ch = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+  if (!ch) return false;
+  const orders = loadOrders();
+  const meta = loadMeta();
+  const files = [
+    new AttachmentBuilder(Buffer.from(JSON.stringify(orders, null, 2)), { name: 'orders.json' }),
+    new AttachmentBuilder(Buffer.from(JSON.stringify(meta)), { name: 'counter.json' }),
+  ];
+  const content = `${DB_SYNC_TAG} อัปเดตอัตโนมัติ: ${orders.length} ออเดอร์ (${bkkDateTime()} UTC+7) *(ห้ามลบข้อความนี้ ใช้กู้ข้อมูลหลังรีสตาร์ท)*`;
+  const existing = await findDbSyncMessage(ch);
+  if (existing) {
+    await existing.edit({ content, files, allowedMentions: { parse: [] } });
+  } else {
+    const sent = await ch.send({ content, files, allowedMentions: { parse: [] } });
+    await sent.pin().catch(() => {});
+  }
+  return true;
+}
+
+async function syncDbFromDiscord() {
+  if (!LOG_CHANNEL_ID) return false;
+  const ch = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+  if (!ch) return false;
+  const syncMsg = await findDbSyncMessage(ch);
+  if (!syncMsg) return false;
+
+  const localOrders = loadOrders();
+  const localMeta = loadMeta();
+  let remoteOrders = [];
+  let remoteMeta = {};
+
+  const ordersAtt = syncMsg.attachments.find((a) => a.name === 'orders.json');
+  if (ordersAtt) {
+    const res = await fetch(ordersAtt.url).catch(() => null);
+    if (res?.ok) {
+      const parsed = await res.json().catch(() => null);
+      if (Array.isArray(parsed)) remoteOrders = parsed;
+    }
+  }
+  const metaAtt = syncMsg.attachments.find((a) => a.name === 'counter.json');
+  if (metaAtt) {
+    const res = await fetch(metaAtt.url).catch(() => null);
+    if (res?.ok) {
+      const parsed = await res.json().catch(() => null);
+      if (parsed && typeof parsed === 'object') remoteMeta = parsed;
+    }
+  }
+
+  const mergedOrders = mergeOrders(localOrders, remoteOrders);
+  const mergedMeta = {
+    ...remoteMeta,
+    ...localMeta,
+    admin: Math.max(localMeta.admin || 0, remoteMeta.admin || 0),
+    lastDailySent: [localMeta.lastDailySent, remoteMeta.lastDailySent].filter(Boolean).sort().pop(),
+    lastMonthlySent: [localMeta.lastMonthlySent, remoteMeta.lastMonthlySent].filter(Boolean).sort().pop(),
+    lastBackupSent: [localMeta.lastBackupSent, remoteMeta.lastBackupSent].filter(Boolean).sort().pop(),
+  };
+
+  fs.writeFileSync(DB, JSON.stringify(mergedOrders, null, 2));
+  fs.writeFileSync(CNT, JSON.stringify(mergedMeta));
+  console.log(`ซิงค์ข้อมูลจาก Discord สำเร็จ: ${mergedOrders.length} ออเดอร์`);
+  if (mergedOrders.length > remoteOrders.length) {
+    await syncDbToDiscord().catch(() => {});
+  }
+  return true;
+}
+
+// ====== กู้คืนออเดอร์ย้อนหลังจากข้อความในห้อง Log ======
+function parseOrdersFromLogMessages(messages) {
+  const recovered = new Map();
+  const upsert = (id, patch) => {
+    const cur = recovered.get(id) || { id };
+    const curRank = STATUS_RANK[cur.status] ?? -1;
+    const nextRank = STATUS_RANK[patch.status] ?? -1;
+    recovered.set(id, {
+      ...cur,
+      ...patch,
+      status: nextRank > curRank ? patch.status : cur.status,
+      productId: cur.productId || patch.productId,
+      price: cur.price ?? patch.price,
+      createdAt: cur.createdAt || patch.createdAt,
+      deliveredAt: cur.deliveredAt || patch.deliveredAt,
+    });
+  };
+
+  for (const m of messages) {
+    const ts = new Date(m.createdTimestamp).toISOString();
+    const content = m.content || '';
+
+    for (const e of m.embeds || []) {
+      if (e.title === '🧾 ลูกค้าส่งสลิปโอนเงิน') {
+        const fields = Object.fromEntries((e.fields || []).map((f) => [f.name, f.value || '']));
+        const id = fields['ออเดอร์']?.replace(/^#/, '').trim();
+        const userId = fields['ลูกค้า']?.match(/\d+/)?.[0];
+        const productId = resolveProductId(fields['สินค้า']);
+        const parsedPrice = parseInt(fields['ยอดที่ต้องชำระ'], 10);
+        const price = !Number.isNaN(parsedPrice)
+          ? parsedPrice
+          : (PRODUCTS.find((p) => p.id === productId)?.price ?? LEGACY_PRICES[productId]);
+        const channelId = fields['ห้อง']?.match(/\d+/)?.[0];
+        const autoPaid = fields['ผลตรวจ']?.includes('ยืนยันชำระเงินอัตโนมัติ');
+        if (id && userId) {
+          upsert(id, {
+            userId,
+            productId,
+            price,
+            channelId,
+            slipUrl: e.image?.url || m.attachments?.first?.()?.url,
+            status: autoPaid ? 'paid' : 'review',
+            createdAt: ts,
+          });
+        }
+      } else if (e.title === '📝 บันทึกประวัติแชทก่อนปิดห้อง') {
+        const orderField = (e.fields || []).find((f) => f.name === 'ออเดอร์')?.value || '';
+        const match = orderField.match(/^#([a-z0-9]+) \((.+) - ([a-z]+)\)$/i);
+        if (match) {
+          const [, id, rawProd, status] = match;
+          const productId = resolveProductId(rawProd);
+          upsert(id, {
+            productId,
+            price: PRODUCTS.find((p) => p.id === productId)?.price ?? LEGACY_PRICES[productId],
+            status,
+            createdAt: ts,
+            ...(COMPLETED_STATUSES.includes(status) ? { deliveredAt: ts } : {}),
+          });
+        }
+      }
+    }
+
+    let match;
+    if ((match = content.match(/✅ ออเดอร์ #([a-z0-9]+) \(([^)]+)\) ของ <@(\d+)> ยืนยันชำระเงิน/))) {
+      const [, id, rawProd, userId] = match;
+      const productId = resolveProductId(rawProd);
+      upsert(id, {
+        userId,
+        productId,
+        price: PRODUCTS.find((p) => p.id === productId)?.price ?? LEGACY_PRICES[productId],
+        status: 'paid',
+        createdAt: ts,
+      });
+    } else if ((match = content.match(/📦 .+ ส่ง (.+?) ให้ <@(\d+)> \(ออเดอร์ #([a-z0-9]+)\)/))) {
+      const [, rawProd, userId, id] = match;
+      const productId = resolveProductId(rawProd);
+      upsert(id, {
+        userId,
+        productId,
+        price: PRODUCTS.find((p) => p.id === productId)?.price ?? LEGACY_PRICES[productId],
+        status: 'delivered',
+        createdAt: ts,
+        deliveredAt: ts,
+      });
+    } else if ((match = content.match(/🔑 .+ ส่งคีย์ให้ <@(\d+)> \(ออเดอร์ #([a-z0-9]+)\)/))) {
+      const [, userId, id] = match;
+      upsert(id, {
+        userId,
+        status: 'done',
+        createdAt: ts,
+        deliveredAt: ts,
+        keySentAt: ts,
+      });
+    }
+  }
+
+  return [...recovered.values()].filter((o) => o.userId && o.productId);
+}
+
+async function recoverOrdersFromLogChannel() {
+  if (!LOG_CHANNEL_ID) return 0;
+  const ch = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+  if (!ch) return 0;
+  const messages = await fetchAllMessages(ch, 3000);
+  const found = parseOrdersFromLogMessages(messages);
+  if (!found.length) return 0;
+  const merged = mergeOrders(loadOrders(), found);
+  fs.writeFileSync(DB, JSON.stringify(merged, null, 2));
+  await syncDbToDiscord().catch(() => {});
+  return found.length;
+}
+
 const staffRow = () => new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId('key').setLabel('ส่งคีย์').setEmoji('🔑').setStyle(ButtonStyle.Primary),
   new ButtonBuilder().setCustomId('send_menu').setLabel('ส่งสินค้า').setEmoji('📦').setStyle(ButtonStyle.Success),
@@ -679,6 +940,29 @@ client.on('interactionCreate', async (i) => {
         return i.reply({ embeds: [buildSalesEmbed('month', monthKey)], components: [salesActionRow()], ephemeral: true });
       }
       return i.reply({ embeds: [buildSalesEmbed('day', bkkDayKey())], components: [salesActionRow()], ephemeral: true });
+    }
+
+    // /recover -> กู้คืนออเดอร์จากห้อง Log หรือจากไฟล์แนบ (เฉพาะทีมงาน)
+    if (i.isChatInputCommand() && i.commandName === 'recover') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      await i.deferReply({ ephemeral: true });
+      const fileAtt = i.options.getAttachment('file');
+      if (fileAtt) {
+        const res = await fetch(fileAtt.url).catch(() => null);
+        const imported = res?.ok ? await res.json().catch(() => null) : null;
+        if (!Array.isArray(imported)) {
+          return i.editReply('⚠️ ไฟล์ที่แนบไม่ใช่รูปแบบ `orders.json` ที่ถูกต้อง');
+        }
+        const merged = mergeOrders(loadOrders(), imported);
+        fs.writeFileSync(DB, JSON.stringify(merged, null, 2));
+        await syncDbToDiscord().catch(() => {});
+        return i.editReply(`✅ นำเข้าและรวมข้อมูลจากไฟล์สำเร็จ (${imported.length} รายการ, รวมทั้งหมด ${merged.length} ออเดอร์)`);
+      }
+      const foundCount = await recoverOrdersFromLogChannel();
+      const total = loadOrders().length;
+      return i.editReply(foundCount > 0
+        ? `✅ กู้คืนข้อมูลจากห้อง Log สำเร็จ (พบ ${foundCount} รายการ, รวมทั้งหมดในระบบ ${total} ออเดอร์)`
+        : `ℹ️ ไม่พบรายการใหม่เพิ่มในห้อง Log (มีทั้งหมด ${total} ออเดอร์)`);
     }
 
     if (i.isButton()) {
