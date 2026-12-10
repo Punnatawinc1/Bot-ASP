@@ -93,6 +93,77 @@ const saveMeta = (patch) => {
 const loadCounter = () => loadMeta().admin || 0;
 const saveCounter = (n) => saveMeta({ admin: n });
 
+// ====== สถานะเปิด-ปิดร้าน และสต็อกคีย์อัตโนมัติ ======
+const KEYS_DB = dataPath('keys.json');
+const LOW_STOCK_THRESHOLD = 3;
+const isShopOpen = () => loadMeta().shopOpen !== false;
+const getShopCloseReason = () => loadMeta().shopCloseReason || 'ร้านปิดให้บริการชั่วคราว กรุณารอเปิดร้านอีกครั้งครับ';
+
+function loadKeys() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(KEYS_DB, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+const saveKeys = (data) => fs.writeFileSync(KEYS_DB, JSON.stringify(data, null, 2));
+const getKeyCount = (productId) => (Array.isArray(loadKeys()[productId]) ? loadKeys()[productId].length : 0);
+
+function addKeys(productId, rawText) {
+  const keys = loadKeys();
+  const list = Array.isArray(keys[productId]) ? [...keys[productId]] : [];
+  const existing = new Set(list);
+  let added = 0;
+  let skipped = 0;
+  for (const line of (rawText || '').split(/\r?\n/)) {
+    const k = line.trim();
+    if (!k) continue;
+    if (existing.has(k)) { skipped += 1; continue; }
+    existing.add(k);
+    list.push(k);
+    added += 1;
+  }
+  keys[productId] = list;
+  saveKeys(keys);
+  return { added, skipped, total: list.length };
+}
+
+function popKey(productId) {
+  const keys = loadKeys();
+  const list = Array.isArray(keys[productId]) ? keys[productId] : [];
+  if (!list.length) return { key: null, remaining: 0 };
+  const key = list.shift();
+  keys[productId] = list;
+  saveKeys(keys);
+  return { key, remaining: list.length };
+}
+
+function clearKeys(productId) {
+  const keys = loadKeys();
+  const removed = Array.isArray(keys[productId]) ? keys[productId].length : 0;
+  keys[productId] = [];
+  saveKeys(keys);
+  return removed;
+}
+
+function buildStockEmbed() {
+  const keys = loadKeys();
+  let totalAll = 0;
+  const lines = PRODUCTS.map((p) => {
+    const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
+    totalAll += count;
+    const badge = count === 0 ? '🔴 หมด' : count <= LOW_STOCK_THRESHOLD ? '🟡 ใกล้หมด' : '🟢 พร้อมส่ง';
+    return `${badge} **${p.label}** — \`${count}\` คีย์`;
+  });
+  return new EmbedBuilder()
+    .setTitle('📦 สต็อกคีย์สินค้าอัตโนมัติ')
+    .setColor(0x5865f2)
+    .setDescription(lines.join('\n') || 'ไม่มีสินค้าในระบบ')
+    .setFooter({ text: `คีย์คงเหลือรวมทั้งหมด ${totalAll} คีย์` })
+    .setTimestamp();
+}
+
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
 });
@@ -104,17 +175,22 @@ function buildPanel() {
   const btn = (id, label, style, emoji) =>
     new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setEmoji(emoji);
 
-  const c = new ContainerBuilder().setAccentColor(0x5865f2);
+  const open = isShopOpen();
+  const statusLine = open
+    ? '🟢 **สถานะร้าน: เปิดให้บริการ**'
+    : `🔴 **สถานะร้าน: ปิดชั่วคราว** — ${getShopCloseReason()}`;
+
+  const c = new ContainerBuilder().setAccentColor(open ? 0x5865f2 : 0xed4245);
   if (HAS_LOGO) {
     c.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL('attachment://logo.png')),
     );
   }
-  c.addTextDisplayComponents(text(`# ${SHOP_NAME}\n${SHOP_DESC}`))
+  c.addTextDisplayComponents(text(`# ${SHOP_NAME}\n${SHOP_DESC}\n${statusLine}`))
     .addSeparatorComponents(sep())
     .addTextDisplayComponents(text('## Shop'))
     .addActionRowComponents(new ActionRowBuilder().addComponents(
-      btn('buy', 'Buy-ซื้อ', ButtonStyle.Success, '🛒'),
+      btn('buy', open ? 'Buy-ซื้อ' : 'ร้านปิดชั่วคราว', open ? ButtonStyle.Success : ButtonStyle.Secondary, open ? '🛒' : '🔒').setDisabled(!open),
       btn('prices', 'Price List-ราคา', ButtonStyle.Secondary, '💰'),
     ))
     .addSeparatorComponents(sep())
@@ -135,6 +211,14 @@ async function postPanel(channel) {
   const msgs = await channel.messages.fetch({ limit: 20 });
   const old = msgs.find((m) => m.author.id === client.user.id && m.flags.has(MessageFlags.IsComponentsV2));
   return old ? old.edit({ ...payload, attachments: [] }) : channel.send(payload);
+}
+
+async function refreshPanel() {
+  if (!PANEL_CHANNEL_ID) return false;
+  const ch = await client.channels.fetch(PANEL_CHANNEL_ID).catch(() => null);
+  if (!ch) return false;
+  await postPanel(ch);
+  return true;
 }
 
 let started = false;
@@ -163,6 +247,59 @@ async function onReady() {
         description: 'กู้คืนออเดอร์จากห้อง Log หรือจากไฟล์ orders.json (เฉพาะทีมงาน)',
         options: [
           { name: 'file', description: 'แนบไฟล์ orders.json ที่ต้องการนำเข้ารวม (ไม่บังคับ)', type: 11, required: false },
+        ],
+      },
+      {
+        name: 'shop',
+        description: 'เปิด/ปิดร้านชั่วคราว หรือดูสถานะร้าน (เฉพาะทีมงาน)',
+        options: [
+          {
+            name: 'action',
+            description: 'เลือกการทำงาน',
+            type: 3,
+            required: true,
+            choices: [
+              { name: '🟢 เปิดร้าน', value: 'open' },
+              { name: '🔴 ปิดร้านชั่วคราว', value: 'close' },
+              { name: 'ℹ️ ดูสถานะร้าน', value: 'status' },
+            ],
+          },
+          { name: 'reason', description: 'ข้อความแจ้งเหตุผล (ใช้ตอนปิดร้าน)', type: 3, required: false },
+        ],
+      },
+      {
+        name: 'stock',
+        description: 'จัดการสต็อกคีย์สินค้าอัตโนมัติ (เฉพาะทีมงาน)',
+        options: [
+          { name: 'view', description: 'ดูจำนวนคีย์คงเหลือของทุกสินค้า', type: 1 },
+          {
+            name: 'add',
+            description: 'เพิ่มคีย์เข้าสต็อก (เปิดฟอร์มวางได้หลายบรรทัด)',
+            type: 1,
+            options: [
+              {
+                name: 'product',
+                description: 'เลือกสินค้า',
+                type: 3,
+                required: true,
+                choices: PRODUCTS.slice(0, 25).map((p) => ({ name: p.label, value: p.id })),
+              },
+            ],
+          },
+          {
+            name: 'clear',
+            description: 'ล้างคีย์ทั้งหมดของสินค้าที่เลือก',
+            type: 1,
+            options: [
+              {
+                name: 'product',
+                description: 'เลือกสินค้า',
+                type: 3,
+                required: true,
+                choices: PRODUCTS.slice(0, 25).map((p) => ({ name: p.label, value: p.id })),
+              },
+            ],
+          },
         ],
       },
     ]);
@@ -883,17 +1020,54 @@ async function deliverProduct(channel, userId, product) {
   return { ok: false, reason: 'ชนิดการส่งไม่ถูกต้อง (ใช้ file / link / none)' };
 }
 
-// ยืนยันชำระเงิน -> แก้ข้อความออเดอร์ (ส่งสินค้าให้แอดมินเลือกเอง)
-async function completePayment(channel, order, by) {
+// ส่งคีย์ให้ลูกค้าในห้อง + อัปเดตสถานะ done (ไม่เก็บ/ไม่ log ตัวคีย์)
+async function sendKeyToChannel(channel, order, rawKey, sentByLabel, sentByUserId) {
+  const key = rawKey.trim().replace(/```/g, "'''");
+  await channel.send({
+    content: `<@${order.userId}>`,
+    embeds: [new EmbedBuilder().setTitle('🔑 คีย์ของคุณ').setDescription('```\n' + key + '\n```')
+      .setColor(0xfee75c).setFooter({ text: 'เก็บคีย์ไว้ ห้ามแชร์ให้ผู้อื่น' })],
+  });
+  // ส่งลิงก์ห้องวิธีใช้งาน/แก้ปัญหาให้ลูกค้าต่อจากคีย์ทันที (เป็นข้อความแยก ไม่ใส่ในแผงออเดอร์)
+  await channel.send(
+    `📖 วิธีใช้งานเบื้องต้น และวิธีแก้ปัญหา ดูได้ที่ <#${GUIDE_CHANNEL_ID}>`
+    + (PANEL_CHANNEL_ID ? `\nถ้ายังแก้ไม่ได้ กดปุ่ม **แจ้งปัญหา** หรือ **Ticket** ที่ <#${PANEL_CHANNEL_ID}>` : ''),
+  );
+  const nowIso = new Date().toISOString();
+  updateOrder(order.id, {
+    status: 'done',
+    deliveredAt: order.deliveredAt ?? nowIso,
+    price: order.price ?? (PRODUCTS.find((p) => p.id === order.productId)?.price ?? 0),
+    keySentBy: sentByUserId,
+    keySentAt: nowIso,
+  });
+  await sendLog(`🔑 ${sentByLabel} ส่งคีย์ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
+}
+
+// ยืนยันชำระเงิน -> แก้ข้อความออเดอร์ + หยิบคีย์จากสต็อกส่งอัตโนมัติ (ถ้ามี)
+async function completePayment(channel, order, by, actorUserId = null) {
   updateOrder(order.id, { status: 'paid' });
   const msg = await channel.messages.fetch(order.messageId).catch(() => null);
   if (msg?.embeds[0]) {
     const embed = EmbedBuilder.from(msg.embeds[0]).setColor(0x57f287).setFooter({ text: `✅ ชำระเงินแล้ว (${by})` });
     await msg.edit({ embeds: [embed], components: [staffRow()] });
   }
-  await channel.send('✅ ชำระเงินเรียบร้อย รอทีมงานส่งสินค้าให้');
   const label = PRODUCTS.find((p) => p.id === order.productId)?.label ?? order.productId;
   await sendLog(`✅ ออเดอร์ #${order.id} (${label}) ของ <@${order.userId}> ยืนยันชำระเงิน (${by})`);
+
+  const popped = popKey(order.productId);
+  if (popped.key) {
+    await sendKeyToChannel(channel, order, popped.key, 'ระบบสต็อกอัตโนมัติ', actorUserId || client.user.id);
+    if (popped.remaining === 0) {
+      await sendLog(`🚨 **คีย์หมดสต็อก!** สินค้า **${label}** เหลือ \`0\` คีย์ (เติมด้วย \`/stock add\`) ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
+    } else if (popped.remaining <= LOW_STOCK_THRESHOLD) {
+      await sendLog(`⚠️ **คีย์ใกล้หมด!** สินค้า **${label}** เหลือ \`${popped.remaining}\` คีย์ (เติมด้วย \`/stock add\`)`);
+    }
+    return { autoKeySent: true, remaining: popped.remaining };
+  }
+
+  await channel.send('✅ ชำระเงินเรียบร้อย รอทีมงานส่งสินค้าให้');
+  return { autoKeySent: false, remaining: 0 };
 }
 
 // ลูกค้าแนบรูปในห้องออเดอร์ -> บอทถามให้กดยืนยัน (มี log [slip] ไว้ debug)
@@ -968,15 +1142,87 @@ client.on('interactionCreate', async (i) => {
         : `ℹ️ ไม่พบรายการใหม่เพิ่มในห้อง Log (มีทั้งหมด ${total} ออเดอร์)`);
     }
 
+    // /shop -> เปิด/ปิดร้านชั่วคราว (เฉพาะทีมงาน)
+    if (i.isChatInputCommand() && i.commandName === 'shop') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const action = i.options.getString('action');
+      if (action === 'open') {
+        saveMeta({ shopOpen: true, shopCloseReason: '' });
+        await refreshPanel().catch(console.error);
+        await sendLog(`🟢 ${i.user.username} เปิดร้านแล้ว`);
+        return i.reply({ content: '🟢 **เปิดร้านแล้ว!** อัปเดตแผงหน้าร้านเรียบร้อย', embeds: [buildStockEmbed()], ephemeral: true });
+      }
+      if (action === 'close') {
+        const reason = (i.options.getString('reason') || '').trim();
+        saveMeta({ shopOpen: false, shopCloseReason: reason });
+        await refreshPanel().catch(console.error);
+        await sendLog(`🔴 ${i.user.username} ปิดร้านชั่วคราว${reason ? ` (${reason})` : ''}`);
+        return i.reply({ content: `🔴 **ปิดร้านชั่วคราวแล้ว!**${reason ? `\nเหตุผล: ${reason}` : ''}`, ephemeral: true });
+      }
+      const open = isShopOpen();
+      return i.reply({
+        content: open ? '🟢 ขณะนี้ **ร้านเปิดให้บริการ**' : `🔴 ขณะนี้ **ร้านปิดชั่วคราว** — ${getShopCloseReason()}`,
+        embeds: [buildStockEmbed()],
+        ephemeral: true,
+      });
+    }
+
+    // /stock -> จัดการสต็อกคีย์อัตโนมัติ (เฉพาะทีมงาน)
+    if (i.isChatInputCommand() && i.commandName === 'stock') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const sub = i.options.getSubcommand();
+      if (sub === 'view') {
+        return i.reply({ embeds: [buildStockEmbed()], ephemeral: true });
+      }
+      const productId = i.options.getString('product');
+      const product = PRODUCTS.find((p) => p.id === productId);
+      const label = product?.label ?? productId;
+      if (sub === 'add') {
+        const modal = new ModalBuilder()
+          .setCustomId(`stock_add_modal:${productId}`)
+          .setTitle(`เพิ่มคีย์: ${label}`.slice(0, 45))
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('keys')
+                .setLabel('วางคีย์ (1 คีย์ ต่อ 1 บรรทัด)')
+                .setPlaceholder('KEY-XXXX-1\nKEY-XXXX-2')
+                .setStyle(TextInputStyle.Paragraph)
+                .setMaxLength(4000)
+                .setRequired(true),
+            ),
+          );
+        return i.showModal(modal);
+      }
+      if (sub === 'clear') {
+        const removed = clearKeys(productId);
+        await sendLog(`🗑️ ${i.user.username} ล้างสต็อกคีย์ของ ${label} (${removed} คีย์)`);
+        return i.reply({
+          content: `🗑️ ล้างคีย์ของ **${label}** ออกแล้ว \`${removed}\` คีย์`,
+          embeds: [buildStockEmbed()],
+          ephemeral: true,
+        });
+      }
+    }
+
     if (i.isButton()) {
       switch (i.customId) {
         case 'buy': {
+          if (!isShopOpen()) {
+            return i.reply({ content: `🔴 ${getShopCloseReason()}`, ephemeral: true });
+          }
+          const keys = loadKeys();
           const menu = new StringSelectMenuBuilder()
             .setCustomId('select_product')
             .setPlaceholder('เลือกสินค้า')
-            .addOptions(PRODUCTS.map((p) => ({
-              label: p.label, value: p.id, description: `${p.price} บาท`,
-            })));
+            .addOptions(PRODUCTS.map((p) => {
+              const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
+              return {
+                label: p.label,
+                value: p.id,
+                description: `${p.price} บาท${count > 0 ? ` • พร้อมส่งอัตโนมัติ ${count} คีย์` : ''}`,
+              };
+            }));
           return i.reply({
             content: 'เลือกสินค้าที่ต้องการ ',
             components: [new ActionRowBuilder().addComponents(menu)],
@@ -985,11 +1231,14 @@ client.on('interactionCreate', async (i) => {
         }
 
         case 'prices': {
-          const lines = PRODUCTS.map((p) => `**${p.label}** - ${p.price} บาท`).join('\n');
-          return i.reply({
-            embeds: [new EmbedBuilder().setTitle(' ราคาสินค้า').setDescription(lines).setColor(0xfee75c)],
-            ephemeral: true,
-          });
+          const keys = loadKeys();
+          const lines = PRODUCTS.map((p) => {
+            const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
+            return `**${p.label}** - ${p.price} บาท${count > 0 ? ` *(พร้อมส่ง ${count} คีย์)*` : ''}`;
+          }).join('\n');
+          const embed = new EmbedBuilder().setTitle(' ราคาสินค้า').setDescription(lines).setColor(0xfee75c);
+          if (!isShopOpen()) embed.setFooter({ text: `🔴 ขณะนี้ร้านปิดชั่วคราว — ${getShopCloseReason()}` });
+          return i.reply({ embeds: [embed], ephemeral: true });
         }
 
         case 'myorders': {
@@ -1152,9 +1401,12 @@ client.on('interactionCreate', async (i) => {
           if (!order) return i.reply({ content: 'ไม่พบออเดอร์ของห้องนี้', ephemeral: true });
           if (PAID.includes(order.status)) return i.reply({ content: 'ยืนยันไปแล้ว', ephemeral: true });
           await i.deferUpdate();
-          await completePayment(i.channel, order, `ยืนยันโดย ${i.user.username}`);
+          const payRes = await completePayment(i.channel, order, `ยืนยันโดย ${i.user.username}`, i.user.id);
+          const msg = payRes.autoKeySent
+            ? `✅ ระบบส่งคีย์จากสต็อกให้ลูกค้าอัตโนมัติแล้ว (เหลือ ${payRes.remaining} คีย์)\nเลือกส่งไฟล์/ลิงก์สินค้าด้านล่างได้เลย 👇 (เห็นเฉพาะคุณ)`
+            : 'เลือกสินค้าที่จะส่งให้ลูกค้า 👇 (เห็นเฉพาะคุณ)';
           return i.followUp({
-            content: 'เลือกสินค้าที่จะส่งให้ลูกค้า 👇 (เห็นเฉพาะคุณ)',
+            content: msg,
             components: [productMenuRow(order)],
             ephemeral: true,
           });
@@ -1261,31 +1513,27 @@ client.on('interactionCreate', async (i) => {
       return i.reply({ embeds: [buildSalesEmbed('month', monthKey)], ephemeral: true });
     }
 
+    // ส่งฟอร์มเพิ่มสต็อกคีย์
+    if (i.isModalSubmit() && i.customId.startsWith('stock_add_modal:')) {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const productId = i.customId.slice('stock_add_modal:'.length);
+      const product = PRODUCTS.find((p) => p.id === productId);
+      const label = product?.label ?? productId;
+      const { added, skipped, total } = addKeys(productId, i.fields.getTextInputValue('keys'));
+      await sendLog(`📦 ${i.user.username} เติมคีย์ให้ ${label} (+${added} คีย์, คงเหลือ ${total})`);
+      return i.reply({
+        content: `✅ เพิ่มคีย์ให้ **${label}** แล้ว: เพิ่ม \`${added}\` คีย์${skipped ? ` (ข้ามที่ซ้ำ \`${skipped}\`)` : ''} • คงเหลือทั้งหมด \`${total}\` คีย์`,
+        embeds: [buildStockEmbed()],
+        ephemeral: true,
+      });
+    }
+
     // ส่งฟอร์มคีย์ -> ส่งให้ลูกค้าในห้อง (ไม่เก็บตัวคีย์ไว้ในไฟล์)
     if (i.isModalSubmit() && i.customId === 'key_modal') {
       if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
       const order = findOrderByChannel(i.channel.id);
       if (!order) return i.reply({ content: 'ไม่พบออเดอร์ของห้องนี้', ephemeral: true });
-      const key = i.fields.getTextInputValue('key').trim().replace(/```/g, "'''");
-      await i.channel.send({
-        content: `<@${order.userId}>`,
-        embeds: [new EmbedBuilder().setTitle('🔑 คีย์ของคุณ').setDescription('```\n' + key + '\n```')
-          .setColor(0xfee75c).setFooter({ text: 'เก็บคีย์ไว้ ห้ามแชร์ให้ผู้อื่น' })],
-      });
-      // ส่งลิงก์ห้องวิธีใช้งาน/แก้ปัญหาให้ลูกค้าต่อจากคีย์ทันที (เป็นข้อความแยก ไม่ใส่ในแผงออเดอร์)
-      await i.channel.send(
-        `📖 วิธีใช้งานเบื้องต้น และวิธีแก้ปัญหา ดูได้ที่ <#${GUIDE_CHANNEL_ID}>`
-        + (PANEL_CHANNEL_ID ? `\nถ้ายังแก้ไม่ได้ กดปุ่ม **แจ้งปัญหา** หรือ **Ticket** ที่ <#${PANEL_CHANNEL_ID}>` : ''),
-      );
-      const nowIso = new Date().toISOString();
-      updateOrder(order.id, {
-        status: 'done',
-        deliveredAt: order.deliveredAt ?? nowIso,
-        price: order.price ?? (PRODUCTS.find((p) => p.id === order.productId)?.price ?? 0),
-        keySentBy: i.user.id,
-        keySentAt: nowIso,
-      });
-      await sendLog(`🔑 ${i.user.username} ส่งคีย์ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
+      await sendKeyToChannel(i.channel, order, i.fields.getTextInputValue('key'), i.user.username, i.user.id);
       return i.reply({ content: 'ส่งคีย์ให้ลูกค้าแล้ว ✅', ephemeral: true });
     }
 
@@ -1340,6 +1588,9 @@ client.on('interactionCreate', async (i) => {
 
     // เลือกสินค้า -> สร้างห้องออเดอร์
     if (i.isStringSelectMenu() && i.customId === 'select_product') {
+      if (!isShopOpen()) {
+        return i.update({ content: `🔴 ${getShopCloseReason()}`, components: [] });
+      }
       const product = PRODUCTS.find((p) => p.id === i.values[0]);
       const embed = new EmbedBuilder()
         .setTitle(' รายการสั่งซื้อ')
