@@ -6,6 +6,7 @@
 //   STAFF_ROLE_ID=     (ไม่บังคับ: ยศทีมงาน)
 //   SLIPOK_API_KEY=, SLIPOK_BRANCH_ID=  (ไม่บังคับ: ตรวจสลิปอัตโนมัติด้วย SlipOK)
 //   LOG_CHANNEL_ID=    (ไม่บังคับ: ห้อง log ของทีมงาน บันทึกว่าใครยืนยัน/ส่งคีย์)
+//   SALES_CHANNEL_ID=  (ห้องสรุปยอดขายอัตโนมัติทุกเที่ยงคืน)
 //   RECEIVER_MATCH=    (ไม่บังคับ: ข้อความที่ต้องเจอในข้อมูลผู้รับ เช่น เลขบัญชี 4 ตัวท้าย)
 //   วางไฟล์ logo.png ไว้โฟลเดอร์เดียวกับ index.js (โลโก้ร้านบนแผงเมนู)
 require('dotenv').config();
@@ -25,6 +26,7 @@ const { TOKEN, GUILD_ID, PANEL_CHANNEL_ID, CATEGORY_ID, STAFF_ROLE_ID,
   SLIPOK_API_KEY, SLIPOK_BRANCH_ID, RECEIVER_MATCH, PROMPTPAY_ID, PROMPTPAY_NAME, LOG_CHANNEL_ID, CUSTOMER_ROLE_ID } = process.env;
 // ห้องที่รวมวิธีใช้งานเบื้องต้นและวิธีแก้ปัญหา (บอทแนบลิงก์ห้องนี้ให้ลูกค้าตอนส่งคีย์) เปลี่ยนได้ด้วยตัวแปร GUIDE_CHANNEL_ID
 const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
+const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
 const LOGO_PATH = path.join(__dirname, 'logo.png');
 const HAS_LOGO = fs.existsSync(LOGO_PATH);
 const findQrFile = () => ['qr.png', 'qr.jpg', 'qr.jpeg']
@@ -68,13 +70,19 @@ try {
 const DB = path.join(__dirname, 'orders.json');
 const loadOrders = () => { try { return JSON.parse(fs.readFileSync(DB, 'utf8')); } catch { return []; } };
 const saveOrders = (o) => fs.writeFileSync(DB, JSON.stringify(o, null, 2));
-// ====== ตัวนับเลขห้อง "ติดต่อแอดมิน" ======
+// ====== ตัวนับเลขห้อง "ติดต่อแอดมิน" และสถานะรายงานยอดขาย ======
 const CNT = path.join(__dirname, 'counter.json');
-const loadCounter = () => { try { return JSON.parse(fs.readFileSync(CNT, 'utf8')).admin || 0; } catch { return 0; } };
-const saveCounter = (n) => fs.writeFileSync(CNT, JSON.stringify({ admin: n }));
+const loadMeta = () => { try { return JSON.parse(fs.readFileSync(CNT, 'utf8')); } catch { return {}; } };
+const saveMeta = (patch) => {
+  const data = { ...loadMeta(), ...patch };
+  fs.writeFileSync(CNT, JSON.stringify(data));
+  return data;
+};
+const loadCounter = () => loadMeta().admin || 0;
+const saveCounter = (n) => saveMeta({ admin: n });
 
 const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
 });
 
 // ====== แผงเมนูหลัก ======
@@ -124,15 +132,28 @@ async function onReady() {
   console.log(`Logged in as ${client.user.tag}`);
   try {
     const guild = await client.guilds.fetch(GUILD_ID);
-    await guild.commands.set([{
-      name: 'setup',
-      description: 'ส่ง/อัปเดตแผงเมนูร้านค้าในห้องนี้',
-      defaultMemberPermissions: PermissionFlagsBits.Administrator.toString(),
-    }]);
+    await guild.commands.set([
+      {
+        name: 'setup',
+        description: 'ส่ง/อัปเดตแผงเมนูร้านค้าในห้องนี้',
+        defaultMemberPermissions: PermissionFlagsBits.Administrator.toString(),
+      },
+      {
+        name: 'sales',
+        description: 'ดูสรุปยอดขายรายวัน/รายเดือน (เฉพาะทีมงาน)',
+        options: [
+          { name: 'date', description: 'ระบุวันที่ เช่น 2026-12-10 หรือ 10/12/2026', type: 3, required: false },
+          { name: 'month', description: 'ระบุเดือน เช่น 2026-12 หรือ 12/2026', type: 3, required: false },
+        ],
+      },
+    ]);
     if (PANEL_CHANNEL_ID) {
       const ch = await client.channels.fetch(PANEL_CHANNEL_ID).catch(() => null);
       if (ch) await postPanel(ch).catch(console.error);
     }
+    await ensureSalesPanel().catch(console.error);
+    await backupOrders(bkkDayKey(), false).catch(console.error);
+    scheduleMidnightSalesReport();
     sendLog('🟢 บอทออนไลน์');
   } catch (err) {
     console.error('startup error:', err);
@@ -224,6 +245,281 @@ async function verifySlip(url, amount) {
 }
 
 const PAID = ['paid', 'delivered', 'done'];
+const COMPLETED_STATUSES = ['delivered', 'done'];
+const LEGACY_PRICES = { 'Pet Farm Aqua': 229 };
+const BKK_OFFSET_MS = 7 * 60 * 60 * 1000;
+const BACKUP_DIR = path.join(__dirname, 'backups');
+const TRANSCRIPT_DIR = path.join(__dirname, 'transcripts');
+const MAX_BACKUPS = 14;
+const closingChannels = new Set();
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const toBkkDate = (d = new Date()) => new Date(d.getTime() + BKK_OFFSET_MS);
+const bkkDayKey = (d = new Date()) => {
+  const b = toBkkDate(d);
+  return `${b.getUTCFullYear()}-${pad2(b.getUTCMonth() + 1)}-${pad2(b.getUTCDate())}`;
+};
+const bkkMonthKey = (d = new Date()) => {
+  const b = toBkkDate(d);
+  return `${b.getUTCFullYear()}-${pad2(b.getUTCMonth() + 1)}`;
+};
+const bkkDateTime = (d = new Date()) => {
+  const b = toBkkDate(d);
+  return `${b.getUTCFullYear()}-${pad2(b.getUTCMonth() + 1)}-${pad2(b.getUTCDate())} ${pad2(b.getUTCHours())}:${pad2(b.getUTCMinutes())}:${pad2(b.getUTCSeconds())}`;
+};
+const normalizeYear = (y) => (y >= 2400 ? y - 543 : y);
+const isValidCalendarDate = (y, m, d) => {
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d;
+};
+
+function parseDayInput(raw) {
+  const s = (raw || '').trim();
+  if (!s) return bkkDayKey();
+  let y; let m; let d;
+  let match = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (match) {
+    [y, m, d] = [normalizeYear(Number(match[1])), Number(match[2]), Number(match[3])];
+  } else if ((match = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/))) {
+    [d, m, y] = [Number(match[1]), Number(match[2]), normalizeYear(Number(match[3]))];
+  } else {
+    return null;
+  }
+  return isValidCalendarDate(y, m, d) ? `${y}-${pad2(m)}-${pad2(d)}` : null;
+}
+
+function parseMonthInput(raw) {
+  const s = (raw || '').trim();
+  if (!s) return bkkMonthKey();
+  let y; let m;
+  let match = s.match(/^(\d{4})[-/](\d{1,2})$/);
+  if (match) {
+    [y, m] = [normalizeYear(Number(match[1])), Number(match[2])];
+  } else if ((match = s.match(/^(\d{1,2})[-/](\d{4})$/))) {
+    [m, y] = [Number(match[1]), normalizeYear(Number(match[2]))];
+  } else {
+    return null;
+  }
+  return m >= 1 && m <= 12 && y >= 2000 && y <= 2100 ? `${y}-${pad2(m)}` : null;
+}
+
+const formatDisplayDate = (key) => { const [y, m, d] = key.split('-'); return `${d}/${m}/${y}`; };
+const formatDisplayMonth = (key) => { const [y, m] = key.split('-'); return `${m}/${y}`; };
+
+function getOrderPrice(order) {
+  if (typeof order.price === 'number') return order.price;
+  return PRODUCTS.find((p) => p.id === order.productId)?.price ?? LEGACY_PRICES[order.productId] ?? 0;
+}
+
+function summarizeSales(mode, key) {
+  const items = new Map();
+  let totalCount = 0;
+  let totalRevenue = 0;
+
+  for (const o of loadOrders()) {
+    if (!COMPLETED_STATUSES.includes(o.status)) continue;
+    const ts = o.deliveredAt || o.keySentAt || o.createdAt;
+    if (!ts) continue;
+    const dt = new Date(ts);
+    if (Number.isNaN(dt.getTime())) continue;
+    const orderKey = mode === 'day' ? bkkDayKey(dt) : bkkMonthKey(dt);
+    if (orderKey !== key) continue;
+
+    const product = PRODUCTS.find((p) => p.id === o.productId);
+    const label = product?.label ?? o.productId;
+    const price = getOrderPrice(o);
+    const prev = items.get(label) || { label, count: 0, revenue: 0 };
+    prev.count += 1;
+    prev.revenue += price;
+    items.set(label, prev);
+    totalCount += 1;
+    totalRevenue += price;
+  }
+
+  const breakdown = [...items.values()].sort((a, b) => b.revenue - a.revenue || b.count - a.count || a.label.localeCompare(b.label));
+  return { totalCount, totalRevenue, breakdown };
+}
+
+function buildSalesEmbed(mode, key) {
+  const { totalCount, totalRevenue, breakdown } = summarizeSales(mode, key);
+  const title = mode === 'day'
+    ? `📊 สรุปยอดขายรายวัน (${formatDisplayDate(key)})`
+    : `📆 สรุปยอดขายรายเดือน (${formatDisplayMonth(key)})`;
+  const listText = breakdown.length
+    ? breakdown.map((x) => `• **${x.label}** — ${x.count} ชิ้น (${x.revenue.toLocaleString('en-US')} บาท)`).join('\n')
+    : 'ไม่มียอดขายในช่วงเวลานี้';
+
+  return new EmbedBuilder()
+    .setTitle(title)
+    .setColor(totalCount > 0 ? 0x57f287 : 0x99aab5)
+    .addFields(
+      { name: '💰 ยอดขายรวม', value: `**${totalRevenue.toLocaleString('en-US')} บาท**`, inline: true },
+      { name: '📦 จำนวนที่ขายได้', value: `**${totalCount} ชิ้น**`, inline: true },
+      { name: '🧾 รายการสินค้าที่ขายได้', value: listText.slice(0, 1024) },
+    )
+    .setFooter({ text: 'นับเฉพาะออเดอร์ที่ส่งมอบแล้ว (delivered / done) • เวลาไทย (UTC+7)' })
+    .setTimestamp();
+}
+
+const salesActionRow = () => new ActionRowBuilder().addComponents(
+  new ButtonBuilder().setCustomId('sales_today').setLabel('ยอดวันนี้   ควยเอ').setEmoji('📅').setStyle(ButtonStyle.Primary),
+  new ButtonBuilder().setCustomId('sales_yesterday').setLabel('ยอดเมื่อวาน  ควยออมจิน').setEmoji('📆').setStyle(ButtonStyle.Secondary),
+  new ButtonBuilder().setCustomId('sales_pick_day').setLabel('เลือกวันที่  Therealpunnawin No1').setEmoji('🔍').setStyle(ButtonStyle.Success),
+  new ButtonBuilder().setCustomId('sales_pick_month').setLabel('ดูรายเดือน').setEmoji('📊').setStyle(ButtonStyle.Secondary),
+);
+
+async function ensureSalesPanel() {
+  if (!SALES_CHANNEL_ID) return;
+  const ch = await client.channels.fetch(SALES_CHANNEL_ID).catch(() => null);
+  if (!ch) return;
+  const msgs = await ch.messages.fetch({ limit: 10 }).catch(() => null);
+  const hasButtons = msgs?.some((m) => m.author.id === client.user.id && m.components?.some((r) => r.components?.some((c) => c.customId?.startsWith('sales_'))));
+  if (!hasButtons) {
+    await ch.send({ embeds: [buildSalesEmbed('day', bkkDayKey())], components: [salesActionRow()] });
+  }
+}
+
+let midnightTimer = null;
+function scheduleMidnightSalesReport() {
+  if (midnightTimer) clearTimeout(midnightTimer);
+  const now = new Date();
+  const bkk = toBkkDate(now);
+  const nextMidnightUtcMs = Date.UTC(bkk.getUTCFullYear(), bkk.getUTCMonth(), bkk.getUTCDate() + 1, 0, 0, 5) - BKK_OFFSET_MS;
+  const delay = Math.max(1000, nextMidnightUtcMs - now.getTime());
+
+  midnightTimer = setTimeout(async () => {
+    try {
+      const fireNow = new Date();
+      const bkkNow = toBkkDate(fireNow);
+      const yesterday = new Date(fireNow.getTime() - 24 * 60 * 60 * 1000);
+      const yDayKey = bkkDayKey(yesterday);
+      const yMonthKey = bkkMonthKey(yesterday);
+      const meta = loadMeta();
+
+      const ch = SALES_CHANNEL_ID ? await client.channels.fetch(SALES_CHANNEL_ID).catch(() => null) : null;
+      if (ch) {
+        if (meta.lastDailySent !== yDayKey) {
+          await ch.send({ embeds: [buildSalesEmbed('day', yDayKey)], components: [salesActionRow()] });
+          saveMeta({ lastDailySent: yDayKey });
+        }
+        if (bkkNow.getUTCDate() === 1 && meta.lastMonthlySent !== yMonthKey) {
+          await ch.send({ embeds: [buildSalesEmbed('month', yMonthKey)], components: [salesActionRow()] });
+          saveMeta({ lastMonthlySent: yMonthKey });
+        }
+      }
+
+      if (meta.lastBackupSent !== yDayKey) {
+        await backupOrders(yDayKey, true);
+        saveMeta({ lastBackupSent: yDayKey });
+      }
+    } catch (err) {
+      console.error('midnight sales report error:', err);
+    } finally {
+      scheduleMidnightSalesReport();
+    }
+  }, delay);
+}
+
+// ====== สำรองข้อมูล orders.json ======
+async function backupOrders(dateKey = bkkDayKey(), sendToDiscord = false) {
+  if (!fs.existsSync(DB)) return null;
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const fileName = `orders-${dateKey}.json`;
+  const dest = path.join(BACKUP_DIR, fileName);
+  fs.copyFileSync(DB, dest);
+
+  const files = fs.readdirSync(BACKUP_DIR).filter((f) => /^orders-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort();
+  while (files.length > MAX_BACKUPS) {
+    fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
+  }
+
+  if (sendToDiscord && LOG_CHANNEL_ID) {
+    const ch = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+    if (ch) {
+      const count = loadOrders().length;
+      await ch.send({
+        content: `💾 สำรองข้อมูล \`orders.json\` ประจำวันที่ ${formatDisplayDate(dateKey)} (${count} ออเดอร์)`,
+        files: [new AttachmentBuilder(dest, { name: fileName })],
+        allowedMentions: { parse: [] },
+      }).catch(console.error);
+    }
+  }
+  return dest;
+}
+
+// ====== บันทึกประวัติแชท (Transcript) ก่อนลบห้อง ======
+async function fetchAllMessages(channel, maxMessages = 1000) {
+  const collected = [];
+  let before;
+  while (collected.length < maxMessages) {
+    const batch = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+    if (!batch.size) break;
+    collected.push(...batch.values());
+    if (batch.size < 100) break;
+    before = batch.last().id;
+  }
+  return collected.reverse();
+}
+
+function formatTranscriptLines(messages) {
+  return messages.map((m) => {
+    const parts = [];
+    if (m.content) parts.push(m.content);
+    for (const a of m.attachments.values()) {
+      parts.push(`[ไฟล์แนบ: ${a.name} (${a.url})]`);
+    }
+    for (const e of m.embeds) {
+      const summary = [e.title, e.description].filter(Boolean).join(' | ').replace(/\s+/g, ' ').slice(0, 200);
+      if (summary) parts.push(`[Embed: ${summary}]`);
+    }
+    return `[${bkkDateTime(m.createdAt)}] ${m.author?.tag || 'Unknown'} (${m.author?.id || '-'}): ${parts.join(' ') || '(ไม่มีข้อความ)'}`;
+  });
+}
+
+async function saveChannelTranscript(channel, closedBy) {
+  const messages = await fetchAllMessages(channel);
+  const order = findOrderByChannel(channel.id);
+  const header = [
+    `=== TRANSCRIPT: #${channel.name} ===`,
+    `Channel ID : ${channel.id}`,
+    `Topic      : ${channel.topic || '-'}`,
+    order ? `Order      : #${order.id} | ${order.productId} | ${order.status} | User: ${order.userId}` : null,
+    `Closed By  : ${closedBy.tag} (${closedBy.id})`,
+    `Closed At  : ${bkkDateTime()} (UTC+7)`,
+    `Messages   : ${messages.length}`,
+    '========================================',
+    '',
+  ].filter((x) => x !== null);
+
+  const text = [...header, ...formatTranscriptLines(messages)].join('\n');
+  fs.mkdirSync(TRANSCRIPT_DIR, { recursive: true });
+  const safeName = channel.name.replace(/[^a-zA-Z0-9ก-๙_-]/g, '_').slice(0, 40) || 'channel';
+  const fileName = `${safeName}-${bkkDayKey()}-${Date.now()}.txt`;
+  const filePath = path.join(TRANSCRIPT_DIR, fileName);
+  fs.writeFileSync(filePath, text, 'utf8');
+
+  if (LOG_CHANNEL_ID) {
+    const logCh = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+    if (logCh) {
+      const embed = new EmbedBuilder()
+        .setTitle('📝 บันทึกประวัติแชทก่อนปิดห้อง')
+        .setColor(0x99aab5)
+        .addFields(
+          { name: 'ห้อง', value: `#${channel.name}`, inline: true },
+          { name: 'ปิดโดย', value: `${closedBy}`, inline: true },
+          { name: 'จำนวนข้อความ', value: `${messages.length}`, inline: true },
+          ...(order ? [{ name: 'ออเดอร์', value: `#${order.id} (${order.productId} - ${order.status})` }] : []),
+        )
+        .setTimestamp();
+      await logCh.send({
+        embeds: [embed],
+        files: [new AttachmentBuilder(filePath, { name: fileName })],
+        allowedMentions: { parse: [] },
+      }).catch(console.error);
+    }
+  }
+  return filePath;
+}
 
 const staffRow = () => new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId('key').setLabel('ส่งคีย์').setEmoji('🔑').setStyle(ButtonStyle.Primary),
@@ -365,6 +661,24 @@ client.on('interactionCreate', async (i) => {
     if (i.isChatInputCommand() && i.commandName === 'setup') {
       await postPanel(i.channel);
       return i.reply({ content: 'อัปเดตแผงแล้ว ✅', ephemeral: true });
+    }
+
+    // /sales -> ดูสรุปยอดขายรายวัน/รายเดือน (เฉพาะทีมงาน)
+    if (i.isChatInputCommand() && i.commandName === 'sales') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const dateRaw = i.options.getString('date');
+      const monthRaw = i.options.getString('month');
+      if (dateRaw) {
+        const dayKey = parseDayInput(dateRaw);
+        if (!dayKey) return i.reply({ content: '⚠️ รูปแบบวันที่ไม่ถูกต้อง (ตัวอย่าง: `2026-12-06` หรือ `06/12/2026`)', ephemeral: true });
+        return i.reply({ embeds: [buildSalesEmbed('day', dayKey)], components: [salesActionRow()], ephemeral: true });
+      }
+      if (monthRaw) {
+        const monthKey = parseMonthInput(monthRaw);
+        if (!monthKey) return i.reply({ content: '⚠️ รูปแบบเดือนไม่ถูกต้อง (ตัวอย่าง: `2026-12` หรือ `12/2026`)', ephemeral: true });
+        return i.reply({ embeds: [buildSalesEmbed('month', monthKey)], components: [salesActionRow()], ephemeral: true });
+      }
+      return i.reply({ embeds: [buildSalesEmbed('day', bkkDayKey())], components: [salesActionRow()], ephemeral: true });
     }
 
     if (i.isButton()) {
@@ -583,15 +897,81 @@ client.on('interactionCreate', async (i) => {
           return i.showModal(modal);
         }
 
+        case 'sales_today': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          return i.reply({ embeds: [buildSalesEmbed('day', bkkDayKey())], ephemeral: true });
+        }
+
+        case 'sales_yesterday': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+          return i.reply({ embeds: [buildSalesEmbed('day', bkkDayKey(yesterday))], ephemeral: true });
+        }
+
+        case 'sales_pick_day': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          const modal = new ModalBuilder().setCustomId('sales_day_modal').setTitle('ดูยอดขายรายวัน').addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('date')
+                .setLabel('วันที่ (เช่น 2026-12-06 หรือ 06/12/2026)')
+                .setPlaceholder(bkkDayKey())
+                .setStyle(TextInputStyle.Short)
+                .setMaxLength(20)
+                .setRequired(false),
+            ),
+          );
+          return i.showModal(modal);
+        }
+
+        case 'sales_pick_month': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          const modal = new ModalBuilder().setCustomId('sales_month_modal').setTitle('ดูยอดขายรายเดือน').addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('month')
+                .setLabel('เดือน (เช่น 2026-12 หรือ 12/2026)')
+                .setPlaceholder(bkkMonthKey())
+                .setStyle(TextInputStyle.Short)
+                .setMaxLength(20)
+                .setRequired(false),
+            ),
+          );
+          return i.showModal(modal);
+        }
+
         case 'close': {
           const ownerId = i.channel.topic?.split(':')[2];
           if (i.user.id !== ownerId && !isStaff(i.member)) {
             return i.reply({ content: 'คุณไม่มีสิทธิ์ปิดห้องนี้', ephemeral: true });
           }
-          await i.reply('🔒 ห้องนี้จะถูกลบใน 5 วินาที...');
-          return setTimeout(() => i.channel.delete().catch(console.error), 5000);
+          if (closingChannels.has(i.channel.id)) {
+            return i.reply({ content: 'กำลังบันทึกประวัติและปิดห้องอยู่ครับ...', ephemeral: true });
+          }
+          closingChannels.add(i.channel.id);
+          await i.reply('🔒 กำลังบันทึกประวัติแชท และจะลบห้องใน 5 วินาที...');
+          await saveChannelTranscript(i.channel, i.user).catch((err) => console.error('transcript error:', err));
+          return setTimeout(
+            () => i.channel.delete().catch(console.error).finally(() => closingChannels.delete(i.channel.id)),
+            5000,
+          );
         }
       }
+    }
+
+    // ส่งฟอร์มดูยอดรายวัน / รายเดือน
+    if (i.isModalSubmit() && i.customId === 'sales_day_modal') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const dayKey = parseDayInput(i.fields.getTextInputValue('date'));
+      if (!dayKey) return i.reply({ content: '⚠️ รูปแบบวันที่ไม่ถูกต้อง (ตัวอย่าง: `2026-12-06` หรือ `06/12/2026`)', ephemeral: true });
+      return i.reply({ embeds: [buildSalesEmbed('day', dayKey)], ephemeral: true });
+    }
+
+    if (i.isModalSubmit() && i.customId === 'sales_month_modal') {
+      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+      const monthKey = parseMonthInput(i.fields.getTextInputValue('month'));
+      if (!monthKey) return i.reply({ content: '⚠️ รูปแบบเดือนไม่ถูกต้อง (ตัวอย่าง: `2026-12` หรือ `12/2026`)', ephemeral: true });
+      return i.reply({ embeds: [buildSalesEmbed('month', monthKey)], ephemeral: true });
     }
 
     // ส่งฟอร์มคีย์ -> ส่งให้ลูกค้าในห้อง (ไม่เก็บตัวคีย์ไว้ในไฟล์)
@@ -610,7 +990,14 @@ client.on('interactionCreate', async (i) => {
         `📖 วิธีใช้งานเบื้องต้น และวิธีแก้ปัญหา ดูได้ที่ <#${GUIDE_CHANNEL_ID}>`
         + (PANEL_CHANNEL_ID ? `\nถ้ายังแก้ไม่ได้ กดปุ่ม **แจ้งปัญหา** หรือ **Ticket** ที่ <#${PANEL_CHANNEL_ID}>` : ''),
       );
-      updateOrder(order.id, { status: 'done', keySentBy: i.user.id, keySentAt: new Date().toISOString() });
+      const nowIso = new Date().toISOString();
+      updateOrder(order.id, {
+        status: 'done',
+        deliveredAt: order.deliveredAt ?? nowIso,
+        price: order.price ?? (PRODUCTS.find((p) => p.id === order.productId)?.price ?? 0),
+        keySentBy: i.user.id,
+        keySentAt: nowIso,
+      });
       await sendLog(`🔑 ${i.user.username} ส่งคีย์ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
       return i.reply({ content: 'ส่งคีย์ให้ลูกค้าแล้ว ✅', ephemeral: true });
     }
@@ -644,13 +1031,19 @@ client.on('interactionCreate', async (i) => {
       await i.deferUpdate();
       const r = await deliverProduct(i.channel, order.userId, product);
       if (!r.ok) return i.editReply({ content: `⚠️ ${r.reason}`, components: [productMenuRow(order)] });
-      if (order.status === 'paid') updateOrder(order.id, { status: 'delivered' });
+      if (order.status === 'paid') {
+        updateOrder(order.id, {
+          status: 'delivered',
+          deliveredAt: order.deliveredAt ?? new Date().toISOString(),
+          price: order.price ?? (PRODUCTS.find((p) => p.id === order.productId)?.price ?? product.price),
+        });
+      }
       await sendLog(`📦 ${i.user.username} ส่ง ${product.label} ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
       const diff = product.id !== order.productId ? '\n(ต่างจากสินค้าที่ลูกค้าสั่ง)' : '';
       const roleOk = await giveRoles(i.guild, order.userId, product);
       const roleMsg = roleOk === true ? '\nให้ยศลูกค้าแล้ว ✅'
         : roleOk === false ? '\n⚠️ ให้ยศไม่สำเร็จ เช็คว่ายศของบอทอยู่สูงกว่ายศลูกค้า และมีสิทธิ์ Manage Roles'
-        : '';
+          : '';
       if (roleOk !== null) await sendLog(`🏷️ ให้ยศ <@${order.userId}> ${roleOk ? 'สำเร็จ' : 'ไม่สำเร็จ'} (ออเดอร์ #${order.id})`);
       return i.editReply({
         content: `ส่ง **${product.label}** ให้ลูกค้าแล้ว ✅${diff}${roleMsg}\nเลือกส่งอันอื่นเพิ่มได้`,
@@ -676,7 +1069,7 @@ client.on('interactionCreate', async (i) => {
 
       const orders = loadOrders();
       orders.push({
-        id: Date.now().toString(36), userId: i.user.id, productId: product.id,
+        id: Date.now().toString(36), userId: i.user.id, productId: product.id, price: product.price,
         channelId: r.channel.id, messageId: r.message.id, status: 'pending', awaitingSlip: false, createdAt: new Date().toISOString(),
       });
       saveOrders(orders);
