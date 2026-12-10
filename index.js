@@ -8,6 +8,7 @@
 //   LOG_CHANNEL_ID=    (ไม่บังคับ: ห้อง log ของทีมงาน บันทึกว่าใครยืนยัน/ส่งคีย์)
 //   SALES_CHANNEL_ID=  (ห้องสรุปยอดขายอัตโนมัติทุกเที่ยงคืน)
 //   ADMIN_CONTROL_CHANNEL_ID= (ห้องแผงควบคุมแอดมิน ปุ่มเปิด-ปิดโหมด Auto)
+//   TRANSCRIPT_CHANNEL_ID= (ห้องเก็บประวัติแชท/Transcript ก่อนปิดห้อง)
 //   RECEIVER_MATCH=    (ไม่บังคับ: ข้อความที่ต้องเจอในข้อมูลผู้รับ เช่น เลขบัญชี 4 ตัวท้าย)
 //   วางไฟล์ logo.png ไว้โฟลเดอร์เดียวกับ index.js (โลโก้ร้านบนแผงเมนู)
 require('dotenv').config();
@@ -29,6 +30,7 @@ const { TOKEN, GUILD_ID, PANEL_CHANNEL_ID, CATEGORY_ID, STAFF_ROLE_ID,
 const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
 const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
 const ADMIN_CONTROL_CHANNEL_ID = process.env.ADMIN_CONTROL_CHANNEL_ID || '1580469943487430666';
+const TRANSCRIPT_CHANNEL_ID = process.env.TRANSCRIPT_CHANNEL_ID || '1580470844285657214';
 const DATA_DIR = process.env.DATA_DIR
   || (process.platform === 'linux' && fs.existsSync('/app/data') ? '/app/data' : __dirname);
 const dataPath = (name) => path.join(DATA_DIR, name);
@@ -736,8 +738,9 @@ async function saveChannelTranscript(channel, closedBy) {
   const filePath = path.join(TRANSCRIPT_DIR, fileName);
   fs.writeFileSync(filePath, text, 'utf8');
 
-  if (LOG_CHANNEL_ID) {
-    const logCh = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+  const targetChannelId = TRANSCRIPT_CHANNEL_ID || LOG_CHANNEL_ID;
+  if (targetChannelId) {
+    const logCh = await client.channels.fetch(targetChannelId).catch(() => null);
     if (logCh) {
       const embed = new EmbedBuilder()
         .setTitle('📝 บันทึกประวัติแชทก่อนปิดห้อง')
