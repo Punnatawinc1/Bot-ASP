@@ -97,12 +97,10 @@ const saveMeta = (patch) => {
 const loadCounter = () => loadMeta().admin || 0;
 const saveCounter = (n) => saveMeta({ admin: n });
 
-// ====== สถานะเปิด-ปิดร้าน และสต็อกคีย์อัตโนมัติ ======
+// ====== โหมด Auto และสต็อกคีย์อัตโนมัติ ======
 const KEYS_DB = dataPath('keys.json');
 const LOW_STOCK_THRESHOLD = 3;
 const isAutoMode = () => loadMeta().autoMode === true;
-const isShopOpen = () => loadMeta().shopOpen !== false;
-const getShopCloseReason = () => loadMeta().shopCloseReason || 'ร้านปิดให้บริการชั่วคราว กรุณารอเปิดร้านอีกครั้งครับ';
 
 function loadKeys() {
   try {
@@ -180,22 +178,17 @@ function buildPanel() {
   const btn = (id, label, style, emoji) =>
     new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setEmoji(emoji);
 
-  const open = isShopOpen();
-  const statusLine = open
-    ? '🟢 **สถานะร้าน: เปิดให้บริการ**'
-    : `🔴 **สถานะร้าน: ปิดชั่วคราว** — ${getShopCloseReason()}`;
-
-  const c = new ContainerBuilder().setAccentColor(open ? 0x5865f2 : 0xed4245);
+  const c = new ContainerBuilder().setAccentColor(0x5865f2);
   if (HAS_LOGO) {
     c.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL('attachment://logo.png')),
     );
   }
-  c.addTextDisplayComponents(text(`# ${SHOP_NAME}\n${SHOP_DESC}\n${statusLine}`))
+  c.addTextDisplayComponents(text(`# ${SHOP_NAME}\n${SHOP_DESC}`))
     .addSeparatorComponents(sep())
     .addTextDisplayComponents(text('## Shop'))
     .addActionRowComponents(new ActionRowBuilder().addComponents(
-      btn('buy', open ? 'Buy-ซื้อ' : 'ร้านปิดชั่วคราว', open ? ButtonStyle.Success : ButtonStyle.Secondary, open ? '🛒' : '🔒').setDisabled(!open),
+      btn('buy', 'Buy-ซื้อ', ButtonStyle.Success, '🛒'),
       btn('prices', 'Price List-ราคา', ButtonStyle.Secondary, '💰'),
     ))
     .addSeparatorComponents(sep())
@@ -218,18 +211,9 @@ async function postPanel(channel) {
   return old ? old.edit({ ...payload, attachments: [] }) : channel.send(payload);
 }
 
-async function refreshPanel() {
-  if (!PANEL_CHANNEL_ID) return false;
-  const ch = await client.channels.fetch(PANEL_CHANNEL_ID).catch(() => null);
-  if (!ch) return false;
-  await postPanel(ch);
-  return true;
-}
-
-// ====== แผงควบคุมแอดมิน (เปิด-ปิดโหมด Auto / เปิด-ปิดร้าน) ======
+// ====== แผงควบคุมแอดมิน (เปิด-ปิดโหมด Auto) ======
 function buildAdminPanel() {
   const auto = isAutoMode();
-  const open = isShopOpen();
   const keys = loadKeys();
   const stockLines = PRODUCTS.map((p) => {
     const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
@@ -239,19 +223,13 @@ function buildAdminPanel() {
 
   return new EmbedBuilder()
     .setTitle('⚙️ แผงควบคุมร้านค้า (Admin)')
-    .setColor(!open ? 0xed4245 : auto ? 0x57f287 : 0x5865f2)
+    .setColor(auto ? 0x57f287 : 0x5865f2)
     .addFields(
       {
         name: '🤖 โหมด Auto',
         value: auto
           ? '🟢 **เปิดใช้งาน** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
           : '⚪ **ปิดอยู่** (โหมดแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
-      },
-      {
-        name: '🏪 สถานะร้าน',
-        value: open
-          ? '🟢 เปิดให้บริการ'
-          : `🔴 ปิดชั่วคราว — ${getShopCloseReason()}`,
       },
       {
         name: '📦 สต็อกคีย์คงเหลือ',
@@ -264,18 +242,12 @@ function buildAdminPanel() {
 
 const adminControlRow = () => {
   const auto = isAutoMode();
-  const open = isShopOpen();
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId('toggle_auto')
       .setLabel(auto ? 'ปิดโหมด Auto' : 'เปิดโหมด Auto')
       .setEmoji(auto ? '🛑' : '🤖')
       .setStyle(auto ? ButtonStyle.Danger : ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId('toggle_shop')
-      .setLabel(open ? 'ปิดร้านชั่วคราว' : 'เปิดร้าน')
-      .setEmoji(open ? '🔴' : '🟢')
-      .setStyle(open ? ButtonStyle.Secondary : ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId('admin_refresh_panel')
       .setLabel('รีเฟรชสถานะ')
@@ -325,24 +297,6 @@ async function onReady() {
         description: 'กู้คืนออเดอร์จากห้อง Log หรือจากไฟล์ orders.json (เฉพาะทีมงาน)',
         options: [
           { name: 'file', description: 'แนบไฟล์ orders.json ที่ต้องการนำเข้ารวม (ไม่บังคับ)', type: 11, required: false },
-        ],
-      },
-      {
-        name: 'shop',
-        description: 'เปิด/ปิดร้านชั่วคราว หรือดูสถานะร้าน (เฉพาะทีมงาน)',
-        options: [
-          {
-            name: 'action',
-            description: 'เลือกการทำงาน',
-            type: 3,
-            required: true,
-            choices: [
-              { name: '🟢 เปิดร้าน', value: 'open' },
-              { name: '🔴 ปิดร้านชั่วคราว', value: 'close' },
-              { name: 'ℹ️ ดูสถานะร้าน', value: 'status' },
-            ],
-          },
-          { name: 'reason', description: 'ข้อความแจ้งเหตุผล (ใช้ตอนปิดร้าน)', type: 3, required: false },
         ],
       },
       {
@@ -1249,33 +1203,6 @@ client.on('interactionCreate', async (i) => {
         : `ℹ️ ไม่พบรายการใหม่เพิ่มในห้อง Log (มีทั้งหมด ${total} ออเดอร์)`);
     }
 
-    // /shop -> เปิด/ปิดร้านชั่วคราว (เฉพาะทีมงาน)
-    if (i.isChatInputCommand() && i.commandName === 'shop') {
-      if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
-      const action = i.options.getString('action');
-      if (action === 'open') {
-        saveMeta({ shopOpen: true, shopCloseReason: '' });
-        await refreshPanel().catch(console.error);
-        await refreshAdminPanel().catch(console.error);
-        await sendLog(`🟢 ${i.user.username} เปิดร้านแล้ว`);
-        return i.reply({ content: '🟢 **เปิดร้านแล้ว!** อัปเดตแผงหน้าร้านเรียบร้อย', embeds: [buildStockEmbed()], ephemeral: true });
-      }
-      if (action === 'close') {
-        const reason = (i.options.getString('reason') || '').trim();
-        saveMeta({ shopOpen: false, shopCloseReason: reason, autoMode: false });
-        await refreshPanel().catch(console.error);
-        await refreshAdminPanel().catch(console.error);
-        await sendLog(`🔴 ${i.user.username} ปิดร้านชั่วคราว${reason ? ` (${reason})` : ''}`);
-        return i.reply({ content: `🔴 **ปิดร้านชั่วคราวแล้ว!**${reason ? `\nเหตุผล: ${reason}` : ''}`, ephemeral: true });
-      }
-      const open = isShopOpen();
-      return i.reply({
-        content: open ? '🟢 ขณะนี้ **ร้านเปิดให้บริการ**' : `🔴 ขณะนี้ **ร้านปิดชั่วคราว** — ${getShopCloseReason()}`,
-        embeds: [buildStockEmbed()],
-        ephemeral: true,
-      });
-    }
-
     // /stock -> จัดการสต็อกคีย์อัตโนมัติ (เฉพาะทีมงาน)
     if (i.isChatInputCommand() && i.commandName === 'stock') {
       if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
@@ -1318,9 +1245,6 @@ client.on('interactionCreate', async (i) => {
     if (i.isButton()) {
       switch (i.customId) {
         case 'buy': {
-          if (!isShopOpen()) {
-            return i.reply({ content: `🔴 ${getShopCloseReason()}`, ephemeral: true });
-          }
           const menu = new StringSelectMenuBuilder()
             .setCustomId('select_product')
             .setPlaceholder('เลือกสินค้า')
@@ -1338,9 +1262,10 @@ client.on('interactionCreate', async (i) => {
 
         case 'prices': {
           const lines = PRODUCTS.map((p) => `**${p.label}** - ${p.price} บาท`).join('\n');
-          const embed = new EmbedBuilder().setTitle(' ราคาสินค้า').setDescription(lines).setColor(0xfee75c);
-          if (!isShopOpen()) embed.setFooter({ text: `🔴 ขณะนี้ร้านปิดชั่วคราว — ${getShopCloseReason()}` });
-          return i.reply({ embeds: [embed], ephemeral: true });
+          return i.reply({
+            embeds: [new EmbedBuilder().setTitle(' ราคาสินค้า').setDescription(lines).setColor(0xfee75c)],
+            ephemeral: true,
+          });
         }
 
         case 'myorders': {
@@ -1581,30 +1506,13 @@ client.on('interactionCreate', async (i) => {
         case 'toggle_auto': {
           if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
           const next = !isAutoMode();
-          const wasClosed = !isShopOpen();
-          saveMeta(next ? { autoMode: true, shopOpen: true, shopCloseReason: '' } : { autoMode: false });
+          saveMeta({ autoMode: next });
           await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
-          if (next && wasClosed) await refreshPanel().catch(console.error);
-          await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto (ร้านเปิดอัตโนมัติ)' : 'ปิดโหมด Auto (ร้านยังเปิดอยู่ — โหมดแอดมินปกติ)'}`);
+          await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto' : 'ปิดโหมด Auto (กลับเป็นโหมดแอดมินปกติ)'}`);
           return i.followUp({
             content: next
-              ? '🤖 **เปิดโหมด Auto แล้ว!** (ร้านเปิดอยู่ — สลิปผ่านจะส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
-              : '👤 **ปิดโหมด Auto แล้ว!** (ร้านยังเปิดตามปกติ — แอดมินกดยืนยันและส่งของเอง)',
-            ephemeral: true,
-          });
-        }
-
-        case 'toggle_shop': {
-          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
-          const next = !isShopOpen();
-          saveMeta(next
-            ? { shopOpen: true, shopCloseReason: '' }
-            : { shopOpen: false, shopCloseReason: getShopCloseReason(), autoMode: false });
-          await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
-          await refreshPanel().catch(console.error);
-          await sendLog(`${next ? '🟢' : '🔴'} ${i.user.username} ${next ? 'เปิดร้านแล้ว' : 'ปิดร้านชั่วคราว'}`);
-          return i.followUp({
-            content: next ? '🟢 **เปิดร้านแล้ว!**' : '🔴 **ปิดร้านชั่วคราวแล้ว!**',
+              ? '🤖 **เปิดโหมด Auto แล้ว!** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
+              : '👤 **ปิดโหมด Auto แล้ว!** (กลับเป็นระบบแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
             ephemeral: true,
           });
         }
@@ -1724,9 +1632,6 @@ client.on('interactionCreate', async (i) => {
 
     // เลือกสินค้า -> สร้างห้องออเดอร์
     if (i.isStringSelectMenu() && i.customId === 'select_product') {
-      if (!isShopOpen()) {
-        return i.update({ content: `🔴 ${getShopCloseReason()}`, components: [] });
-      }
       const product = PRODUCTS.find((p) => p.id === i.values[0]);
       const embed = new EmbedBuilder()
         .setTitle(' รายการสั่งซื้อ')
