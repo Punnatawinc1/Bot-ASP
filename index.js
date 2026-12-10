@@ -1100,6 +1100,16 @@ async function sendKeyToChannel(channel, order, rawKey, sentByLabel, sentByUserI
   await sendLog(`🔑 ${sentByLabel} ส่งคีย์ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
 }
 
+async function notifyStockLevel(productId, remaining, extraNote = '') {
+  const label = PRODUCTS.find((p) => p.id === productId)?.label ?? productId;
+  const suffix = extraNote ? ` (${extraNote})` : '';
+  if (remaining === 0) {
+    await sendLog(`🚨 **คีย์หมดสต็อก!** สินค้า **${label}** เหลือ \`0\` คีย์${suffix} (เติมด้วย \`/stock add\` หรือปุ่มเติมคีย์) ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
+  } else if (remaining <= LOW_STOCK_THRESHOLD) {
+    await sendLog(`⚠️ **คีย์ใกล้หมด!** สินค้า **${label}** เหลือ \`${remaining}\` คีย์${suffix} (เติมด้วย \`/stock add\` หรือปุ่มเติมคีย์)`);
+  }
+}
+
 // ยืนยันชำระเงิน -> แก้ข้อความออเดอร์ (ถ้า autoFulfill = true จะส่งสินค้า + ให้ยศ + หยิบคีย์อัตโนมัติ)
 async function completePayment(channel, order, by, actorUserId = null, autoFulfill = false) {
   updateOrder(order.id, { status: 'paid' });
@@ -1138,16 +1148,12 @@ async function completePayment(channel, order, by, actorUserId = null, autoFulfi
   const popped = popKey(order.productId);
   if (popped.key) {
     await sendKeyToChannel(channel, order, popped.key, 'ระบบอัตโนมัติ (โหมด Auto)', actorUserId || client.user.id);
-    if (popped.remaining === 0) {
-      await sendLog(`🚨 **คีย์หมดสต็อก!** สินค้า **${label}** เหลือ \`0\` คีย์ (เติมด้วย \`/stock add\`) ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
-    } else if (popped.remaining <= LOW_STOCK_THRESHOLD) {
-      await sendLog(`⚠️ **คีย์ใกล้หมด!** สินค้า **${label}** เหลือ \`${popped.remaining}\` คีย์ (เติมด้วย \`/stock add\`)`);
-    }
+    await notifyStockLevel(order.productId, popped.remaining);
     await refreshAdminPanel().catch(console.error);
     return { autoKeySent: true, autoDelivered, remaining: popped.remaining };
   }
 
-  await sendLog(`🚨 **คีย์หมดสต็อก!** สินค้า **${label}** เหลือ \`0\` คีย์ (ออเดอร์ #${order.id} รอแอดมินส่งคีย์เอง) ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
+  await notifyStockLevel(order.productId, 0, `ออเดอร์ #${order.id} รอแอดมินส่งคีย์เอง`);
   await channel.send(`✅ ชำระเงินเรียบร้อยแล้ว แต่คีย์ในสต็อกหมดชั่วคราว รอทีมงานส่งคีย์ให้ภายหลัง ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
   await refreshAdminPanel().catch(console.error);
   return { autoKeySent: false, autoDelivered, remaining: 0 };
@@ -1459,12 +1465,25 @@ client.on('interactionCreate', async (i) => {
           if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
           const order = findOrderByChannel(i.channel.id);
           if (!order || !PAID.includes(order.status)) return i.reply({ content: 'ออเดอร์นี้ยังไม่ได้ยืนยันชำระเงิน', ephemeral: true });
-          const modal = new ModalBuilder().setCustomId('key_modal').setTitle('ส่งคีย์ให้ลูกค้า').addComponents(
-            new ActionRowBuilder().addComponents(
-              new TextInputBuilder().setCustomId('key').setLabel('คีย์')
-                .setStyle(TextInputStyle.Paragraph).setMaxLength(1000).setRequired(true),
-            ),
-          );
+          if (order.status !== 'done') {
+            const popped = popKey(order.productId);
+            if (popped.key) {
+              await i.deferReply({ ephemeral: true });
+              await sendKeyToChannel(i.channel, order, popped.key, `${i.user.username} (จากสต็อก)`, i.user.id);
+              await notifyStockLevel(order.productId, popped.remaining);
+              await refreshAdminPanel().catch(console.error);
+              return i.editReply(`✅ ส่งคีย์จากสต็อกให้ลูกค้าแล้ว (เหลือ \`${popped.remaining}\` คีย์)`);
+            }
+          }
+          const modal = new ModalBuilder()
+            .setCustomId('key_modal')
+            .setTitle(order.status === 'done' ? 'ส่งคีย์เพิ่ม (ออเดอร์นี้ส่งแล้ว)' : 'ส่งคีย์ (สต็อกหมด - กรอกเอง)')
+            .addComponents(
+              new ActionRowBuilder().addComponents(
+                new TextInputBuilder().setCustomId('key').setLabel('คีย์')
+                  .setStyle(TextInputStyle.Paragraph).setMaxLength(1000).setRequired(true),
+              ),
+            );
           return i.showModal(modal);
         }
 
