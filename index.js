@@ -7,6 +7,7 @@
 //   SLIPOK_API_KEY=, SLIPOK_BRANCH_ID=  (ไม่บังคับ: ตรวจสลิปอัตโนมัติด้วย SlipOK)
 //   LOG_CHANNEL_ID=    (ไม่บังคับ: ห้อง log ของทีมงาน บันทึกว่าใครยืนยัน/ส่งคีย์)
 //   SALES_CHANNEL_ID=  (ห้องสรุปยอดขายอัตโนมัติทุกเที่ยงคืน)
+//   ADMIN_CONTROL_CHANNEL_ID= (ห้องแผงควบคุมแอดมิน ปุ่มเปิด-ปิดโหมด Auto)
 //   RECEIVER_MATCH=    (ไม่บังคับ: ข้อความที่ต้องเจอในข้อมูลผู้รับ เช่น เลขบัญชี 4 ตัวท้าย)
 //   วางไฟล์ logo.png ไว้โฟลเดอร์เดียวกับ index.js (โลโก้ร้านบนแผงเมนู)
 require('dotenv').config();
@@ -27,6 +28,7 @@ const { TOKEN, GUILD_ID, PANEL_CHANNEL_ID, CATEGORY_ID, STAFF_ROLE_ID,
 // ห้องที่รวมวิธีใช้งานเบื้องต้นและวิธีแก้ปัญหา (บอทแนบลิงก์ห้องนี้ให้ลูกค้าตอนส่งคีย์) เปลี่ยนได้ด้วยตัวแปร GUIDE_CHANNEL_ID
 const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
 const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
+const ADMIN_CONTROL_CHANNEL_ID = process.env.ADMIN_CONTROL_CHANNEL_ID || '1580469943487430666';
 const DATA_DIR = process.env.DATA_DIR
   || (process.platform === 'linux' && fs.existsSync('/app/data') ? '/app/data' : __dirname);
 const dataPath = (name) => path.join(DATA_DIR, name);
@@ -96,6 +98,7 @@ const saveCounter = (n) => saveMeta({ admin: n });
 // ====== สถานะเปิด-ปิดร้าน และสต็อกคีย์อัตโนมัติ ======
 const KEYS_DB = dataPath('keys.json');
 const LOW_STOCK_THRESHOLD = 3;
+const isAutoMode = () => loadMeta().autoMode === true;
 const isShopOpen = () => loadMeta().shopOpen !== false;
 const getShopCloseReason = () => loadMeta().shopCloseReason || 'ร้านปิดให้บริการชั่วคราว กรุณารอเปิดร้านอีกครั้งครับ';
 
@@ -177,7 +180,9 @@ function buildPanel() {
 
   const open = isShopOpen();
   const statusLine = open
-    ? '🟢 **สถานะร้าน: เปิดให้บริการ**'
+    ? (isAutoMode()
+      ? '🟢 **สถานะร้าน: เปิดให้บริการ** (⚡ โหมด Auto — ส่งสินค้าและคีย์อัตโนมัติ)'
+      : '🟢 **สถานะร้าน: เปิดให้บริการ**')
     : `🔴 **สถานะร้าน: ปิดชั่วคราว** — ${getShopCloseReason()}`;
 
   const c = new ContainerBuilder().setAccentColor(open ? 0x5865f2 : 0xed4245);
@@ -218,6 +223,79 @@ async function refreshPanel() {
   const ch = await client.channels.fetch(PANEL_CHANNEL_ID).catch(() => null);
   if (!ch) return false;
   await postPanel(ch);
+  return true;
+}
+
+// ====== แผงควบคุมแอดมิน (เปิด-ปิดโหมด Auto / เปิด-ปิดร้าน) ======
+function buildAdminPanel() {
+  const auto = isAutoMode();
+  const open = isShopOpen();
+  const keys = loadKeys();
+  const stockLines = PRODUCTS.map((p) => {
+    const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
+    const badge = count === 0 ? '🔴' : count <= LOW_STOCK_THRESHOLD ? '🟡' : '🟢';
+    return `${badge} **${p.label}**: \`${count}\` คีย์`;
+  }).join('\n');
+
+  return new EmbedBuilder()
+    .setTitle('⚙️ แผงควบคุมร้านค้า (Admin)')
+    .setColor(!open ? 0xed4245 : auto ? 0x57f287 : 0x5865f2)
+    .addFields(
+      {
+        name: '🤖 โหมด Auto',
+        value: auto
+          ? '🟢 **เปิดใช้งาน** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
+          : '⚪ **ปิดอยู่** (โหมดแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
+      },
+      {
+        name: '🏪 สถานะร้าน',
+        value: open
+          ? '🟢 เปิดให้บริการ'
+          : `🔴 ปิดชั่วคราว — ${getShopCloseReason()}`,
+      },
+      {
+        name: '📦 สต็อกคีย์คงเหลือ',
+        value: (stockLines || 'ไม่มีสินค้าในระบบ').slice(0, 1024),
+      },
+    )
+    .setFooter({ text: 'กดปุ่มด้านล่างเพื่อสลับโหมด • เติมคีย์ด้วย /stock add' })
+    .setTimestamp();
+}
+
+const adminControlRow = () => {
+  const auto = isAutoMode();
+  const open = isShopOpen();
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('toggle_auto')
+      .setLabel(auto ? 'ปิดโหมด Auto' : 'เปิดโหมด Auto')
+      .setEmoji(auto ? '🛑' : '🤖')
+      .setStyle(auto ? ButtonStyle.Danger : ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId('toggle_shop')
+      .setLabel(open ? 'ปิดร้านชั่วคราว' : 'เปิดร้าน')
+      .setEmoji(open ? '🔴' : '🟢')
+      .setStyle(open ? ButtonStyle.Secondary : ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('admin_refresh_panel')
+      .setLabel('รีเฟรชสถานะ')
+      .setEmoji('🔄')
+      .setStyle(ButtonStyle.Secondary),
+  );
+};
+
+async function postAdminPanel(channel) {
+  const payload = { embeds: [buildAdminPanel()], components: [adminControlRow()] };
+  const msgs = await channel.messages.fetch({ limit: 20 });
+  const old = msgs.find((m) => m.author.id === client.user.id && m.components?.some((r) => r.components?.some((c) => c.customId === 'toggle_auto')));
+  return old ? old.edit(payload) : channel.send(payload);
+}
+
+async function refreshAdminPanel() {
+  if (!ADMIN_CONTROL_CHANNEL_ID) return false;
+  const ch = await client.channels.fetch(ADMIN_CONTROL_CHANNEL_ID).catch(() => null);
+  if (!ch) return false;
+  await postAdminPanel(ch);
   return true;
 }
 
@@ -313,6 +391,7 @@ async function onReady() {
       if (ch) await postPanel(ch).catch(console.error);
     }
     await ensureSalesPanel().catch(console.error);
+    await refreshAdminPanel().catch(console.error);
     await backupOrders(bkkDayKey(), false).catch(console.error);
     scheduleMidnightSalesReport();
     sendLog('🟢 บอทออนไลน์');
@@ -1044,8 +1123,8 @@ async function sendKeyToChannel(channel, order, rawKey, sentByLabel, sentByUserI
   await sendLog(`🔑 ${sentByLabel} ส่งคีย์ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
 }
 
-// ยืนยันชำระเงิน -> แก้ข้อความออเดอร์ + หยิบคีย์จากสต็อกส่งอัตโนมัติ (ถ้ามี)
-async function completePayment(channel, order, by, actorUserId = null) {
+// ยืนยันชำระเงิน -> แก้ข้อความออเดอร์ (ถ้า autoFulfill = true จะส่งสินค้า + ให้ยศ + หยิบคีย์อัตโนมัติ)
+async function completePayment(channel, order, by, actorUserId = null, autoFulfill = false) {
   updateOrder(order.id, { status: 'paid' });
   const msg = await channel.messages.fetch(order.messageId).catch(() => null);
   if (msg?.embeds[0]) {
@@ -1055,19 +1134,46 @@ async function completePayment(channel, order, by, actorUserId = null) {
   const label = PRODUCTS.find((p) => p.id === order.productId)?.label ?? order.productId;
   await sendLog(`✅ ออเดอร์ #${order.id} (${label}) ของ <@${order.userId}> ยืนยันชำระเงิน (${by})`);
 
+  if (!autoFulfill) {
+    await channel.send('✅ ชำระเงินเรียบร้อย รอทีมงานส่งสินค้าให้');
+    return { autoKeySent: false, autoDelivered: false, remaining: 0 };
+  }
+
+  const product = PRODUCTS.find((p) => p.id === order.productId);
+  let autoDelivered = false;
+  if (product) {
+    const delRes = await deliverProduct(channel, order.userId, product);
+    if (delRes.ok) {
+      autoDelivered = true;
+      updateOrder(order.id, {
+        status: 'delivered',
+        deliveredAt: order.deliveredAt ?? new Date().toISOString(),
+        price: order.price ?? product.price,
+      });
+      await sendLog(`📦 ระบบอัตโนมัติ ส่ง ${product.label} ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
+      const roleOk = await giveRoles(channel.guild, order.userId, product);
+      if (roleOk !== null) {
+        await sendLog(`🏷️ ให้ยศ <@${order.userId}> ${roleOk ? 'สำเร็จ' : 'ไม่สำเร็จ'} (ออเดอร์ #${order.id})`);
+      }
+    }
+  }
+
   const popped = popKey(order.productId);
   if (popped.key) {
-    await sendKeyToChannel(channel, order, popped.key, 'ระบบสต็อกอัตโนมัติ', actorUserId || client.user.id);
+    await sendKeyToChannel(channel, order, popped.key, 'ระบบอัตโนมัติ (โหมด Auto)', actorUserId || client.user.id);
     if (popped.remaining === 0) {
       await sendLog(`🚨 **คีย์หมดสต็อก!** สินค้า **${label}** เหลือ \`0\` คีย์ (เติมด้วย \`/stock add\`) ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
     } else if (popped.remaining <= LOW_STOCK_THRESHOLD) {
       await sendLog(`⚠️ **คีย์ใกล้หมด!** สินค้า **${label}** เหลือ \`${popped.remaining}\` คีย์ (เติมด้วย \`/stock add\`)`);
     }
-    return { autoKeySent: true, remaining: popped.remaining };
+    await refreshAdminPanel().catch(console.error);
+    return { autoKeySent: true, autoDelivered, remaining: popped.remaining };
   }
 
-  await channel.send('✅ ชำระเงินเรียบร้อย รอทีมงานส่งสินค้าให้');
-  return { autoKeySent: false, remaining: 0 };
+  await sendLog(`🚨 **คีย์หมดสต็อก!** สินค้า **${label}** เหลือ \`0\` คีย์ (ออเดอร์ #${order.id} รอแอดมินส่งคีย์เอง) ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
+  await channel.send(`✅ ชำระเงินเรียบร้อยแล้ว แต่คีย์ในสต็อกหมดชั่วคราว รอทีมงานส่งคีย์ให้ภายหลัง ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
+  await refreshAdminPanel().catch(console.error);
+  return { autoKeySent: false, autoDelivered, remaining: 0 };
 }
 
 // ลูกค้าแนบรูปในห้องออเดอร์ -> บอทถามให้กดยืนยัน (มี log [slip] ไว้ debug)
@@ -1149,6 +1255,7 @@ client.on('interactionCreate', async (i) => {
       if (action === 'open') {
         saveMeta({ shopOpen: true, shopCloseReason: '' });
         await refreshPanel().catch(console.error);
+        await refreshAdminPanel().catch(console.error);
         await sendLog(`🟢 ${i.user.username} เปิดร้านแล้ว`);
         return i.reply({ content: '🟢 **เปิดร้านแล้ว!** อัปเดตแผงหน้าร้านเรียบร้อย', embeds: [buildStockEmbed()], ephemeral: true });
       }
@@ -1156,6 +1263,7 @@ client.on('interactionCreate', async (i) => {
         const reason = (i.options.getString('reason') || '').trim();
         saveMeta({ shopOpen: false, shopCloseReason: reason });
         await refreshPanel().catch(console.error);
+        await refreshAdminPanel().catch(console.error);
         await sendLog(`🔴 ${i.user.username} ปิดร้านชั่วคราว${reason ? ` (${reason})` : ''}`);
         return i.reply({ content: `🔴 **ปิดร้านชั่วคราวแล้ว!**${reason ? `\nเหตุผล: ${reason}` : ''}`, ephemeral: true });
       }
@@ -1196,6 +1304,7 @@ client.on('interactionCreate', async (i) => {
       }
       if (sub === 'clear') {
         const removed = clearKeys(productId);
+        await refreshAdminPanel().catch(console.error);
         await sendLog(`🗑️ ${i.user.username} ล้างสต็อกคีย์ของ ${label} (${removed} คีย์)`);
         return i.reply({
           content: `🗑️ ล้างคีย์ของ **${label}** ออกแล้ว \`${removed}\` คีย์`,
@@ -1212,6 +1321,7 @@ client.on('interactionCreate', async (i) => {
             return i.reply({ content: `🔴 ${getShopCloseReason()}`, ephemeral: true });
           }
           const keys = loadKeys();
+          const auto = isAutoMode();
           const menu = new StringSelectMenuBuilder()
             .setCustomId('select_product')
             .setPlaceholder('เลือกสินค้า')
@@ -1220,7 +1330,7 @@ client.on('interactionCreate', async (i) => {
               return {
                 label: p.label,
                 value: p.id,
-                description: `${p.price} บาท${count > 0 ? ` • พร้อมส่งอัตโนมัติ ${count} คีย์` : ''}`,
+                description: `${p.price} บาท${auto && count > 0 ? ` • พร้อมส่งอัตโนมัติ ${count} คีย์` : ''}`,
               };
             }));
           return i.reply({
@@ -1232,9 +1342,10 @@ client.on('interactionCreate', async (i) => {
 
         case 'prices': {
           const keys = loadKeys();
+          const auto = isAutoMode();
           const lines = PRODUCTS.map((p) => {
             const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
-            return `**${p.label}** - ${p.price} บาท${count > 0 ? ` *(พร้อมส่ง ${count} คีย์)*` : ''}`;
+            return `**${p.label}** - ${p.price} บาท${auto && count > 0 ? ` *(พร้อมส่ง ${count} คีย์)*` : ''}`;
           }).join('\n');
           const embed = new EmbedBuilder().setTitle(' ราคาสินค้า').setDescription(lines).setColor(0xfee75c);
           if (!isShopOpen()) embed.setFooter({ text: `🔴 ขณะนี้ร้านปิดชั่วคราว — ${getShopCloseReason()}` });
@@ -1364,14 +1475,14 @@ client.on('interactionCreate', async (i) => {
               const amountOk = d.amount === undefined || Number(d.amount) === product.price;
               const receiverOk = !RECEIVER_MATCH || JSON.stringify(d).includes(RECEIVER_MATCH);
               if (ok && !dup && amountOk && receiverOk) {
-                if (ADMIN_CONFIRM) {
+                if (ADMIN_CONFIRM && !isAutoMode()) {
                   updateOrder(order.id, { status: 'review', slipRef: d.transRef ?? null });
                   await logSlip(order, product, '✅ SlipOK ตรวจผ่าน (ยอดตรง ไม่ซ้ำ) รอแอดมินกดยืนยัน', 0x57f287);
                   return i.channel.send(`✅ ตรวจสลิปผ่านแล้ว รอแอดมินกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
                 }
                 updateOrder(order.id, { status: 'paid', slipRef: d.transRef ?? null });
-                await logSlip(order, product, '✅ SlipOK ตรวจผ่าน ยืนยันชำระเงินอัตโนมัติ', 0x57f287);
-                return completePayment(i.channel, order, 'ตรวจสลิปอัตโนมัติ');
+                await logSlip(order, product, '✅ SlipOK ตรวจผ่าน ยืนยันและส่งสินค้าอัตโนมัติ', 0x57f287);
+                return completePayment(i.channel, order, 'ตรวจสลิปอัตโนมัติ (โหมด Auto)', client.user.id, true);
               }
               failReason = dup ? 'สลิปนี้เคยถูกใช้แล้ว'
                 : !amountOk ? 'ยอดเงินไม่ตรงกับราคาสินค้า'
@@ -1401,12 +1512,9 @@ client.on('interactionCreate', async (i) => {
           if (!order) return i.reply({ content: 'ไม่พบออเดอร์ของห้องนี้', ephemeral: true });
           if (PAID.includes(order.status)) return i.reply({ content: 'ยืนยันไปแล้ว', ephemeral: true });
           await i.deferUpdate();
-          const payRes = await completePayment(i.channel, order, `ยืนยันโดย ${i.user.username}`, i.user.id);
-          const msg = payRes.autoKeySent
-            ? `✅ ระบบส่งคีย์จากสต็อกให้ลูกค้าอัตโนมัติแล้ว (เหลือ ${payRes.remaining} คีย์)\nเลือกส่งไฟล์/ลิงก์สินค้าด้านล่างได้เลย 👇 (เห็นเฉพาะคุณ)`
-            : 'เลือกสินค้าที่จะส่งให้ลูกค้า 👇 (เห็นเฉพาะคุณ)';
+          await completePayment(i.channel, order, `ยืนยันโดย ${i.user.username}`, i.user.id, false);
           return i.followUp({
-            content: msg,
+            content: 'เลือกสินค้าที่จะส่งให้ลูกค้า 👇 (เห็นเฉพาะคุณ)',
             components: [productMenuRow(order)],
             ephemeral: true,
           });
@@ -1479,6 +1587,39 @@ client.on('interactionCreate', async (i) => {
           return i.showModal(modal);
         }
 
+        case 'toggle_auto': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          const next = !isAutoMode();
+          saveMeta({ autoMode: next });
+          await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
+          await refreshPanel().catch(console.error);
+          await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto' : 'ปิดโหมด Auto (กลับเป็นโหมดแอดมินปกติ)'}`);
+          return i.followUp({
+            content: next
+              ? '🤖 **เปิดโหมด Auto แล้ว!** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
+              : '👤 **ปิดโหมด Auto แล้ว!** (กลับเป็นระบบแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
+            ephemeral: true,
+          });
+        }
+
+        case 'toggle_shop': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          const next = !isShopOpen();
+          saveMeta({ shopOpen: next, shopCloseReason: next ? '' : getShopCloseReason() });
+          await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
+          await refreshPanel().catch(console.error);
+          await sendLog(`${next ? '🟢' : '🔴'} ${i.user.username} ${next ? 'เปิดร้านแล้ว' : 'ปิดร้านชั่วคราว'}`);
+          return i.followUp({
+            content: next ? '🟢 **เปิดร้านแล้ว!**' : '🔴 **ปิดร้านชั่วคราวแล้ว!**',
+            ephemeral: true,
+          });
+        }
+
+        case 'admin_refresh_panel': {
+          if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
+          return i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
+        }
+
         case 'close': {
           const ownerId = i.channel.topic?.split(':')[2];
           if (i.user.id !== ownerId && !isStaff(i.member)) {
@@ -1520,6 +1661,7 @@ client.on('interactionCreate', async (i) => {
       const product = PRODUCTS.find((p) => p.id === productId);
       const label = product?.label ?? productId;
       const { added, skipped, total } = addKeys(productId, i.fields.getTextInputValue('keys'));
+      await refreshAdminPanel().catch(console.error);
       await sendLog(`📦 ${i.user.username} เติมคีย์ให้ ${label} (+${added} คีย์, คงเหลือ ${total})`);
       return i.reply({
         content: `✅ เพิ่มคีย์ให้ **${label}** แล้ว: เพิ่ม \`${added}\` คีย์${skipped ? ` (ข้ามที่ซ้ำ \`${skipped}\`)` : ''} • คงเหลือทั้งหมด \`${total}\` คีย์`,
