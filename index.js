@@ -1262,7 +1262,7 @@ client.on('interactionCreate', async (i) => {
       }
       if (action === 'close') {
         const reason = (i.options.getString('reason') || '').trim();
-        saveMeta({ shopOpen: false, shopCloseReason: reason });
+        saveMeta({ shopOpen: false, shopCloseReason: reason, autoMode: false });
         await refreshPanel().catch(console.error);
         await refreshAdminPanel().catch(console.error);
         await sendLog(`🔴 ${i.user.username} ปิดร้านชั่วคราว${reason ? ` (${reason})` : ''}`);
@@ -1581,13 +1581,15 @@ client.on('interactionCreate', async (i) => {
         case 'toggle_auto': {
           if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
           const next = !isAutoMode();
-          saveMeta({ autoMode: next });
+          const wasClosed = !isShopOpen();
+          saveMeta(next ? { autoMode: true, shopOpen: true, shopCloseReason: '' } : { autoMode: false });
           await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
-          await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto' : 'ปิดโหมด Auto (กลับเป็นโหมดแอดมินปกติ)'}`);
+          if (next && wasClosed) await refreshPanel().catch(console.error);
+          await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto (ร้านเปิดอัตโนมัติ)' : 'ปิดโหมด Auto (ร้านยังเปิดอยู่ — โหมดแอดมินปกติ)'}`);
           return i.followUp({
             content: next
-              ? '🤖 **เปิดโหมด Auto แล้ว!** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
-              : '👤 **ปิดโหมด Auto แล้ว!** (กลับเป็นระบบแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
+              ? '🤖 **เปิดโหมด Auto แล้ว!** (ร้านเปิดอยู่ — สลิปผ่านจะส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
+              : '👤 **ปิดโหมด Auto แล้ว!** (ร้านยังเปิดตามปกติ — แอดมินกดยืนยันและส่งของเอง)',
             ephemeral: true,
           });
         }
@@ -1595,7 +1597,9 @@ client.on('interactionCreate', async (i) => {
         case 'toggle_shop': {
           if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
           const next = !isShopOpen();
-          saveMeta({ shopOpen: next, shopCloseReason: next ? '' : getShopCloseReason() });
+          saveMeta(next
+            ? { shopOpen: true, shopCloseReason: '' }
+            : { shopOpen: false, shopCloseReason: getShopCloseReason(), autoMode: false });
           await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
           await refreshPanel().catch(console.error);
           await sendLog(`${next ? '🟢' : '🔴'} ${i.user.username} ${next ? 'เปิดร้านแล้ว' : 'ปิดร้านชั่วคราว'}`);
