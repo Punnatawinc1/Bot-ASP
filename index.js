@@ -180,9 +180,7 @@ function buildPanel() {
 
   const open = isShopOpen();
   const statusLine = open
-    ? (isAutoMode()
-      ? '🟢 **สถานะร้าน: เปิดให้บริการ** (⚡ โหมด Auto — ส่งสินค้าและคีย์อัตโนมัติ)'
-      : '🟢 **สถานะร้าน: เปิดให้บริการ**')
+    ? '🟢 **สถานะร้าน: เปิดให้บริการ**'
     : `🔴 **สถานะร้าน: ปิดชั่วคราว** — ${getShopCloseReason()}`;
 
   const c = new ContainerBuilder().setAccentColor(open ? 0x5865f2 : 0xed4245);
@@ -1320,19 +1318,14 @@ client.on('interactionCreate', async (i) => {
           if (!isShopOpen()) {
             return i.reply({ content: `🔴 ${getShopCloseReason()}`, ephemeral: true });
           }
-          const keys = loadKeys();
-          const auto = isAutoMode();
           const menu = new StringSelectMenuBuilder()
             .setCustomId('select_product')
             .setPlaceholder('เลือกสินค้า')
-            .addOptions(PRODUCTS.map((p) => {
-              const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
-              return {
-                label: p.label,
-                value: p.id,
-                description: `${p.price} บาท${auto && count > 0 ? ` • พร้อมส่งอัตโนมัติ ${count} คีย์` : ''}`,
-              };
-            }));
+            .addOptions(PRODUCTS.map((p) => ({
+              label: p.label,
+              value: p.id,
+              description: `${p.price} บาท`,
+            })));
           return i.reply({
             content: 'เลือกสินค้าที่ต้องการ ',
             components: [new ActionRowBuilder().addComponents(menu)],
@@ -1341,12 +1334,7 @@ client.on('interactionCreate', async (i) => {
         }
 
         case 'prices': {
-          const keys = loadKeys();
-          const auto = isAutoMode();
-          const lines = PRODUCTS.map((p) => {
-            const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
-            return `**${p.label}** - ${p.price} บาท${auto && count > 0 ? ` *(พร้อมส่ง ${count} คีย์)*` : ''}`;
-          }).join('\n');
+          const lines = PRODUCTS.map((p) => `**${p.label}** - ${p.price} บาท`).join('\n');
           const embed = new EmbedBuilder().setTitle(' ราคาสินค้า').setDescription(lines).setColor(0xfee75c);
           if (!isShopOpen()) embed.setFooter({ text: `🔴 ขณะนี้ร้านปิดชั่วคราว — ${getShopCloseReason()}` });
           return i.reply({ embeds: [embed], ephemeral: true });
@@ -1592,7 +1580,6 @@ client.on('interactionCreate', async (i) => {
           const next = !isAutoMode();
           saveMeta({ autoMode: next });
           await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
-          await refreshPanel().catch(console.error);
           await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto' : 'ปิดโหมด Auto (กลับเป็นโหมดแอดมินปกติ)'}`);
           return i.followUp({
             content: next
