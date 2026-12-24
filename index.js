@@ -61,7 +61,7 @@ const PRODUCTS = [
   { id: 'Fishing Bit town', label: 'Fishing Bit town', price: 239 },
   { id: 'Fishing Last city', label: 'Fishing Last city', price: 259 },
   { id: 'Fishing Test Town', label: 'Fishing Test Town', price: 239 },
-  { id: 'Newthings(GTA SAN)', label: 'Newthings(GTA SAN)', price: 239 },
+  { id: 'Newthings(GTA SAN)', label: 'Newthings(GTA SAN)', price: 249 },
 ];
 
 // ลิงก์/ไฟล์สินค้าเก็บแยกในไฟล์ delivery.json (ไม่ขึ้น GitHub) เพื่อไม่ให้ลิงก์หลุดจาก repo สาธารณะ
