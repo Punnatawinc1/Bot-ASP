@@ -706,63 +706,253 @@ async function fetchAllMessages(channel, maxMessages = 1000) {
   return collected.reverse();
 }
 
-function formatTranscriptLines(messages) {
-  return messages.map((m) => {
-    const parts = [];
-    if (m.content) parts.push(m.content);
-    for (const a of m.attachments.values()) {
-      parts.push(`[ไฟล์แนบ: ${a.name} (${a.url})]`);
-    }
-    for (const e of m.embeds) {
-      const summary = [e.title, e.description].filter(Boolean).join(' | ').replace(/\s+/g, ' ').slice(0, 200);
-      if (summary) parts.push(`[Embed: ${summary}]`);
-    }
-    return `[${bkkDateTime(m.createdAt)}] ${m.author?.tag || 'Unknown'} (${m.author?.id || '-'}): ${parts.join(' ') || '(ไม่มีข้อความ)'}`;
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isSafeHttpUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+}
+
+function isImageAttachment(att) {
+  if (!att) return false;
+  if (typeof att.contentType === 'string' && att.contentType.toLowerCase().startsWith('image/')) return true;
+  return /\.(png|jpe?g|gif|webp|bmp)$/i.test(att.name || '');
+}
+
+function guessImageMime(att) {
+  if (typeof att?.contentType === 'string' && att.contentType.toLowerCase().startsWith('image/')) {
+    return att.contentType.split(';')[0].trim().toLowerCase();
+  }
+  const ext = (att?.name || '').split('.').pop()?.toLowerCase();
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'bmp') return 'image/bmp';
+  return 'image/png';
+}
+
+async function fetchImageAsDataUri(url, mime, maxBytes) {
+  if (!isSafeHttpUrl(url) || maxBytes <= 0) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const lenHeader = Number(res.headers.get('content-length') || 0);
+    if (lenHeader > 0 && lenHeader > maxBytes) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > maxBytes) return null;
+    const dataUri = `data:${mime};base64,${buf.toString('base64')}`;
+    return { dataUri, bytes: buf.length };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildTranscriptHtml({ channel, order, closedBy, messages, embeddedMap, skippedImages }) {
+  const closedAt = bkkDateTime();
+  const embeddedCount = embeddedMap ? embeddedMap.size : 0;
+
+  const metaItems = [
+    ['ห้อง', `#${channel.name}`],
+    ['Channel ID', channel.id],
+    ['Topic', channel.topic || '-'],
+    ...(order ? [['ออเดอร์', `#${order.id} | ${order.productId} | ${order.status} | User: ${order.userId}`]] : []),
+    ['ปิดโดย', `${closedBy.tag} (${closedBy.id})`],
+    ['ปิดเมื่อ', `${closedAt} (UTC+7)`],
+    ['ข้อความทั้งหมด', `${messages.length} ข้อความ`],
+    ['รูปภาพที่ฝังในไฟล์', skippedImages > 0 ? `${embeddedCount} รูป (ข้าม ${skippedImages} รูปเนื่องจากเกินขนาด/โหลดไม่ได้)` : `${embeddedCount} รูป`],
+  ].map(([k, v]) => `<div class="meta-row"><span class="meta-key">${escapeHtml(k)}:</span> <span class="meta-val">${escapeHtml(v)}</span></div>`).join('\n');
+
+  const messagesHtml = messages.map((m) => {
+    const authorName = m.author?.tag || m.author?.username || 'Unknown';
+    const authorId = m.author?.id || '-';
+    const botBadge = m.author?.bot ? '<span class="bot-badge">BOT</span>' : '';
+    const timeStr = bkkDateTime(m.createdAt);
+    const contentHtml = m.content
+      ? `<div class="content">${escapeHtml(m.content)}</div>`
+      : '';
+
+    const embedsHtml = (m.embeds || []).map((e) => {
+      const titleHtml = e.title ? `<div class="embed-title">${escapeHtml(e.title)}</div>` : '';
+      const descHtml = e.description ? `<div class="embed-desc">${escapeHtml(e.description)}</div>` : '';
+      const fieldsHtml = (e.fields || []).length
+        ? `<div class="embed-fields">${e.fields.map((f) => `<div class="embed-field"><div class="embed-field-name">${escapeHtml(f.name)}</div><div class="embed-field-val">${escapeHtml(f.value)}</div></div>`).join('')}</div>`
+        : '';
+      const borderColor = typeof e.color === 'number' ? `#${e.color.toString(16).padStart(6, '0')}` : '#5865f2';
+      if (!titleHtml && !descHtml && !fieldsHtml) return '';
+      return `<div class="embed" style="border-left-color:${borderColor}">${titleHtml}${descHtml}${fieldsHtml}</div>`;
+    }).join('');
+
+    const attachmentsHtml = [...(m.attachments?.values?.() || [])].map((a) => {
+      const key = `${m.id}:${a.id || a.url}`;
+      const attName = a.name || 'file';
+      const safeHref = isSafeHttpUrl(a.url) ? `<a href="${escapeHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(attName)}</a>` : escapeHtml(attName);
+      if (embeddedMap && embeddedMap.has(key)) {
+        return `<div class="attachment img-wrap"><img src="${embeddedMap.get(key)}" alt="${escapeHtml(attName)}" loading="lazy" onclick="openLightbox(this.src, this.alt)"><div class="att-caption">🖼️ ${escapeHtml(attName)} (ฝังในไฟล์แล้ว ดูได้ถาวร)</div></div>`;
+      }
+      if (isImageAttachment(a)) {
+        return `<div class="attachment fallback">🖼️ รูปภาพ: ${safeHref} <span class="warn">(ไม่ได้ฝังในไฟล์ — เกินขีดจำกัดขนาดหรือโหลดไม่สำเร็จ)</span></div>`;
+      }
+      return `<div class="attachment fallback">📎 ไฟล์แนบ: ${safeHref}</div>`;
+    }).join('');
+
+    const emptyHtml = (!contentHtml && !embedsHtml && !attachmentsHtml) ? '<div class="content muted">(ไม่มีข้อความ)</div>' : '';
+
+    return `<div class="msg">
+      <div class="msg-head">
+        <span class="author">${escapeHtml(authorName)}</span>${botBadge}
+        <span class="author-id">(${escapeHtml(authorId)})</span>
+        <span class="time">${escapeHtml(timeStr)}</span>
+      </div>
+      ${contentHtml}${embedsHtml}${attachmentsHtml}${emptyHtml}
+    </div>`;
+  }).join('\n');
+
+  return `<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Transcript - #${escapeHtml(channel.name)}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px 48px; background: #1e1f22; color: #dbdee1; font-family: "Segoe UI", Tahoma, "Noto Sans Thai", sans-serif; line-height: 1.5; }
+  .wrap { max-width: 920px; margin: 0 auto; }
+  .header { background: #2b2d31; border: 1px solid #3f4147; border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }
+  .header h1 { margin: 0 0 12px; font-size: 20px; color: #f2f3f5; }
+  .meta-row { font-size: 13px; margin: 3px 0; word-break: break-word; }
+  .meta-key { color: #949ba4; font-weight: 600; display: inline-block; min-width: 130px; }
+  .meta-val { color: #dbdee1; }
+  .msg { background: #2b2d31; border-radius: 8px; padding: 12px 16px; margin-bottom: 10px; border-left: 3px solid #3f4147; }
+  .msg-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin-bottom: 4px; }
+  .author { color: #f2f3f5; font-weight: 600; font-size: 15px; }
+  .bot-badge { background: #5865f2; color: #fff; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; letter-spacing: 0.4px; }
+  .author-id { color: #80848e; font-size: 12px; }
+  .time { color: #949ba4; font-size: 12px; margin-left: auto; }
+  .content { white-space: pre-wrap; word-break: break-word; font-size: 14px; color: #dbdee1; margin-top: 2px; }
+  .muted { color: #80848e; font-style: italic; }
+  .embed { background: #232428; border-left: 4px solid #5865f2; border-radius: 4px; padding: 10px 14px; margin-top: 8px; max-width: 640px; }
+  .embed-title { color: #f2f3f5; font-weight: 600; font-size: 14px; margin-bottom: 4px; }
+  .embed-desc { white-space: pre-wrap; word-break: break-word; font-size: 13px; color: #dbdee1; }
+  .embed-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-top: 8px; }
+  .embed-field-name { color: #f2f3f5; font-weight: 600; font-size: 12px; }
+  .embed-field-val { white-space: pre-wrap; word-break: break-word; font-size: 13px; color: #dbdee1; }
+  .attachment { margin-top: 8px; }
+  .img-wrap img { max-width: 100%; max-height: 460px; border-radius: 6px; border: 1px solid #3f4147; cursor: zoom-in; display: block; background: #1e1f22; }
+  .att-caption { font-size: 12px; color: #949ba4; margin-top: 4px; }
+  .fallback { background: #232428; border: 1px solid #3f4147; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+  .fallback a { color: #00a8fc; text-decoration: none; word-break: break-all; }
+  .fallback a:hover { text-decoration: underline; }
+  .warn { color: #f0b232; }
+  .lightbox { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.88); z-index: 9999; align-items: center; justify-content: center; flex-direction: column; padding: 24px; cursor: zoom-out; }
+  .lightbox.open { display: flex; }
+  .lightbox img { max-width: 96vw; max-height: 86vh; border-radius: 6px; box-shadow: 0 8px 32px rgba(0,0,0,0.6); }
+  .lightbox-cap { color: #dbdee1; font-size: 13px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>📝 Transcript: #${escapeHtml(channel.name)}</h1>
+    ${metaItems}
+  </div>
+  ${messagesHtml}
+</div>
+<div id="lightbox" class="lightbox" onclick="closeLightbox()">
+  <img id="lightbox-img" src="" alt="">
+  <div id="lightbox-cap" class="lightbox-cap"></div>
+</div>
+<script>
+  function openLightbox(src, alt) {
+    document.getElementById('lightbox-img').src = src;
+    document.getElementById('lightbox-cap').textContent = alt + ' (คลิกที่ใดก็ได้หรือกด Esc เพื่อปิด)';
+    document.getElementById('lightbox').classList.add('open');
+  }
+  function closeLightbox() {
+    document.getElementById('lightbox').classList.remove('open');
+  }
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') closeLightbox();
   });
+</script>
+</body>
+</html>`;
 }
 
 async function saveChannelTranscript(channel, closedBy) {
   const messages = await fetchAllMessages(channel);
   const order = findOrderByChannel(channel.id);
-  const header = [
-    `=== TRANSCRIPT: #${channel.name} ===`,
-    `Channel ID : ${channel.id}`,
-    `Topic      : ${channel.topic || '-'}`,
-    order ? `Order      : #${order.id} | ${order.productId} | ${order.status} | User: ${order.userId}` : null,
-    `Closed By  : ${closedBy.tag} (${closedBy.id})`,
-    `Closed At  : ${bkkDateTime()} (UTC+7)`,
-    `Messages   : ${messages.length}`,
-    '========================================',
-    '',
-  ].filter((x) => x !== null);
-
-  const text = [...header, ...formatTranscriptLines(messages)].join('\n');
-  fs.mkdirSync(TRANSCRIPT_DIR, { recursive: true });
-  const safeName = channel.name.replace(/[^a-zA-Z0-9ก-๙_-]/g, '_').slice(0, 40) || 'channel';
-  const fileName = `${safeName}-${bkkDayKey()}-${Date.now()}.txt`;
-  const filePath = path.join(TRANSCRIPT_DIR, fileName);
-  fs.writeFileSync(filePath, text, 'utf8');
 
   const targetChannelId = TRANSCRIPT_CHANNEL_ID || LOG_CHANNEL_ID;
-  if (targetChannelId) {
-    const logCh = await client.channels.fetch(targetChannelId).catch(() => null);
-    if (logCh) {
-      const embed = new EmbedBuilder()
-        .setTitle('📝 บันทึกประวัติแชทก่อนปิดห้อง')
-        .setColor(0x99aab5)
-        .addFields(
-          { name: 'ห้อง', value: `#${channel.name}`, inline: true },
-          { name: 'ปิดโดย', value: `${closedBy}`, inline: true },
-          { name: 'จำนวนข้อความ', value: `${messages.length}`, inline: true },
-          ...(order ? [{ name: 'ออเดอร์', value: `#${order.id} (${order.productId} - ${order.status})` }] : []),
-        )
-        .setTimestamp();
-      await logCh.send({
-        embeds: [embed],
-        files: [new AttachmentBuilder(filePath, { name: fileName })],
-        allowedMentions: { parse: [] },
-      }).catch(console.error);
+  const logCh = targetChannelId ? await client.channels.fetch(targetChannelId).catch(() => null) : null;
+  const uploadLimit = logCh?.guild?.maximumUploadLimit ?? 10 * 1024 * 1024;
+  const maxTotalRawBytes = Math.max(1024 * 1024, Math.floor((uploadLimit - 1.5 * 1024 * 1024) / 1.37));
+  const maxSingleImageBytes = Math.min(4 * 1024 * 1024, maxTotalRawBytes);
+
+  const embeddedMap = new Map();
+  let usedRawBytes = 0;
+  let skippedImages = 0;
+
+  for (const m of messages) {
+    for (const a of (m.attachments?.values?.() || [])) {
+      if (!isImageAttachment(a)) continue;
+      const remaining = maxTotalRawBytes - usedRawBytes;
+      const allowed = Math.min(maxSingleImageBytes, remaining);
+      if (allowed <= 0) { skippedImages += 1; continue; }
+      const img = await fetchImageAsDataUri(a.url, guessImageMime(a), allowed);
+      if (img) {
+        embeddedMap.set(`${m.id}:${a.id || a.url}`, img.dataUri);
+        usedRawBytes += img.bytes;
+      } else {
+        skippedImages += 1;
+      }
     }
+  }
+
+  let html = buildTranscriptHtml({ channel, order, closedBy, messages, embeddedMap, skippedImages });
+  let embeddedCount = embeddedMap.size;
+  if (Buffer.byteLength(html, 'utf8') >= uploadLimit - 64 * 1024) {
+    const totalImgs = embeddedMap.size + skippedImages;
+    html = buildTranscriptHtml({ channel, order, closedBy, messages, embeddedMap: new Map(), skippedImages: totalImgs });
+    embeddedCount = 0;
+    skippedImages = totalImgs;
+  }
+
+  fs.mkdirSync(TRANSCRIPT_DIR, { recursive: true });
+  const asciiName = channel.name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  const fileName = `transcript-${asciiName || channel.id.slice(-6)}-${bkkDayKey()}-${Date.now()}.html`;
+  const filePath = path.join(TRANSCRIPT_DIR, fileName);
+  fs.writeFileSync(filePath, html, 'utf8');
+
+  if (logCh) {
+    const imgFieldText = skippedImages > 0
+      ? `${embeddedCount} รูป (ข้าม ${skippedImages} รูป)`
+      : `${embeddedCount} รูป`;
+    const embed = new EmbedBuilder()
+      .setTitle('📝 บันทึกประวัติแชทก่อนปิดห้อง')
+      .setColor(0x99aab5)
+      .addFields(
+        { name: 'ห้อง', value: `#${channel.name}`, inline: true },
+        { name: 'ปิดโดย', value: `${closedBy}`, inline: true },
+        { name: 'จำนวนข้อความ', value: `${messages.length}`, inline: true },
+        { name: 'รูปภาพที่ฝังไว้', value: imgFieldText, inline: true },
+        ...(order ? [{ name: 'ออเดอร์', value: `#${order.id} (${order.productId} - ${order.status})` }] : []),
+      )
+      .setTimestamp();
+    await logCh.send({
+      embeds: [embed],
+      files: [new AttachmentBuilder(filePath, { name: fileName })],
+      allowedMentions: { parse: [] },
+    }).catch(console.error);
   }
   return filePath;
 }
