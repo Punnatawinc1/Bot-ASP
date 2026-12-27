@@ -9,6 +9,7 @@
 //   SALES_CHANNEL_ID=  (ห้องสรุปยอดขายอัตโนมัติทุกเที่ยงคืน)
 //   ADMIN_CONTROL_CHANNEL_ID= (ห้องแผงควบคุมแอดมิน ปุ่มเปิด-ปิดโหมด Auto)
 //   TRANSCRIPT_CHANNEL_ID= (ห้องเก็บประวัติแชท/Transcript ก่อนปิดห้อง)
+//   REDOWNLOAD_CHANNEL_ID= (ไม่บังคับ: ห้องให้ลูกค้ากดรับไฟล์/ลิงก์สินค้าที่ซื้อไปแล้ว)
 //   RECEIVER_MATCH=    (ไม่บังคับ: ข้อความที่ต้องเจอในข้อมูลผู้รับ เช่น เลขบัญชี 4 ตัวท้าย)
 //   วางไฟล์ logo.png ไว้โฟลเดอร์เดียวกับ index.js (โลโก้ร้านบนแผงเมนู)
 require('dotenv').config();
@@ -31,6 +32,7 @@ const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
 const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
 const ADMIN_CONTROL_CHANNEL_ID = process.env.ADMIN_CONTROL_CHANNEL_ID || '1580469943487430666';
 const TRANSCRIPT_CHANNEL_ID = process.env.TRANSCRIPT_CHANNEL_ID || '1580470844285657214';
+const REDOWNLOAD_CHANNEL_ID = process.env.REDOWNLOAD_CHANNEL_ID || '';
 const DATA_DIR = process.env.DATA_DIR
   || (process.platform === 'linux' && fs.existsSync('/app/data') ? '/app/data' : __dirname);
 const dataPath = (name) => path.join(DATA_DIR, name);
@@ -300,6 +302,132 @@ async function refreshAdminPanel() {
   return true;
 }
 
+// ====== แผงรับไฟล์ / ลิงก์สินค้าใหม่ (เช็กสิทธิ์ตามออเดอร์ที่ชำระแล้วเท่านั้น) ======
+function buildRedownloadPanel() {
+  return new EmbedBuilder()
+    .setTitle('📦 รับไฟล์ / ลิงก์สินค้าใหม่')
+    .setColor(0x57f287)
+    .setDescription(
+      [
+        'กดปุ่มด้านล่างเพื่อรับลิงก์หรือไฟล์สินค้าที่ **คุณเคยสั่งซื้อและยืนยันชำระเงินแล้ว**',
+        '',
+        '🔒 **ระบบความปลอดภัย:**',
+        '• บอทจะตรวจสอบประวัติการซื้อของบัญชีคุณโดยอัตโนมัติ',
+        '• ส่งให้เฉพาะสินค้าที่คุณซื้อแล้วเท่านั้น (ไม่ส่งสินค้าอื่น)',
+        '• ข้อความลิงก์จะขึ้นแบบ **เห็นเฉพาะคุณคนเดียว** เท่านั้น',
+      ].join('\n'),
+    )
+    .setFooter({ text: 'ห้ามแชร์ลิงก์หรือไฟล์ให้ผู้อื่น • หากไม่พบรายการสั่งซื้อ ติดต่อแอดมินผ่านปุ่ม Ticket' });
+}
+
+const redownloadRow = () => new ActionRowBuilder().addComponents(
+  new ButtonBuilder()
+    .setCustomId('redownload_open')
+    .setLabel('รับไฟล์ที่ซื้อไปแล้ว')
+    .setEmoji('📦')
+    .setStyle(ButtonStyle.Success),
+);
+
+async function postRedownloadPanel(channel) {
+  const payload = { embeds: [buildRedownloadPanel()], components: [redownloadRow()] };
+  const msgs = await channel.messages.fetch({ limit: 20 });
+  const old = msgs.find((m) => m.author.id === client.user.id && m.components?.some((r) => r.components?.some((c) => c.customId === 'redownload_open')));
+  return old ? old.edit(payload) : channel.send(payload);
+}
+
+function getOwnedProductIds(userId) {
+  const owned = new Set();
+  for (const o of loadOrders()) {
+    if (o.userId !== userId || !PAID.includes(o.status)) continue;
+    if (Array.isArray(o.deliveredProducts) && o.deliveredProducts.length > 0) {
+      for (const rawId of o.deliveredProducts) {
+        const resolved = resolveProductId(rawId);
+        if (resolved) owned.add(resolved);
+      }
+    } else if (o.productId) {
+      const resolved = resolveProductId(o.productId);
+      if (resolved) owned.add(resolved);
+    }
+  }
+  return [...owned];
+}
+
+function buildRedownloadReply(guild, productId) {
+  const product = PRODUCTS.find((p) => p.id === productId);
+  const label = product?.label ?? productId;
+  const d = DELIVERY[productId] ?? product?.delivery;
+  if (!d || d.type === 'none') {
+    return {
+      ok: false,
+      label,
+      payload: {
+        content: `⚠️ สินค้า **${label}** ยังไม่ได้ตั้งค่าลิงก์/ไฟล์ในระบบ กรุณากดปุ่ม **Ticket** เพื่อให้แอดมินส่งให้ครับ`,
+        ephemeral: true,
+      },
+    };
+  }
+  if (d.type === 'link') {
+    if (!d.url) {
+      return {
+        ok: false,
+        label,
+        payload: {
+          content: `⚠️ ไม่พบลิงก์สำหรับสินค้า **${label}** กรุณาติดต่อแอดมินผ่านปุ่ม **Ticket** ครับ`,
+          ephemeral: true,
+        },
+      };
+    }
+    const embed = new EmbedBuilder()
+      .setTitle(`📦 ลิงก์สินค้า: ${label}`)
+      .setColor(0x57f287)
+      .setDescription(`${d.url}\n\n${GUIDE_CHANNEL_ID ? `📖 วิธีใช้งานเบื้องต้น: <#${GUIDE_CHANNEL_ID}>` : ''}`)
+      .setFooter({ text: 'ข้อความนี้เห็นเฉพาะคุณคนเดียว • ห้ามแชร์ลิงก์ให้ผู้อื่น' })
+      .setTimestamp();
+    return { ok: true, label, payload: { embeds: [embed], ephemeral: true } };
+  }
+  if (d.type === 'file') {
+    const full = [dataPath(d.path), path.join(__dirname, d.path)].find((p) => fs.existsSync(p));
+    if (!full) {
+      return {
+        ok: false,
+        label,
+        payload: {
+          content: `⚠️ ไม่พบไฟล์ของสินค้า **${label}** บนเซิร์ฟเวอร์ กรุณาติดต่อแอดมินผ่านปุ่ม **Ticket** ครับ`,
+          ephemeral: true,
+        },
+      };
+    }
+    const limit = guild?.maximumUploadLimit ?? 10 * 1024 * 1024;
+    if (fs.statSync(full).size > limit) {
+      return {
+        ok: false,
+        label,
+        payload: {
+          content: `⚠️ ไฟล์ของสินค้า **${label}** ใหญ่เกินขีดจำกัดการส่งของ Discord กรุณาติดต่อแอดมินผ่านปุ่ม **Ticket** เพื่อรับลิงก์ครับ`,
+          ephemeral: true,
+        },
+      };
+    }
+    return {
+      ok: true,
+      label,
+      payload: {
+        content: `📦 ไฟล์สินค้า **${label}** (เห็นเฉพาะคุณคนเดียว • ห้ามแชร์ให้ผู้อื่น)`,
+        files: [new AttachmentBuilder(full)],
+        ephemeral: true,
+      },
+    };
+  }
+  return {
+    ok: false,
+    label,
+    payload: {
+      content: `⚠️ การตั้งค่าการส่งสำหรับสินค้า **${label}** ไม่ถูกต้อง กรุณาติดต่อแอดมินผ่านปุ่ม **Ticket** ครับ`,
+      ephemeral: true,
+    },
+  };
+}
+
 let started = false;
 async function onReady() {
   if (started) return;
@@ -311,6 +439,11 @@ async function onReady() {
       {
         name: 'setup',
         description: 'ส่ง/อัปเดตแผงเมนูร้านค้าในห้องนี้',
+        defaultMemberPermissions: PermissionFlagsBits.Administrator.toString(),
+      },
+      {
+        name: 'setup-redownload',
+        description: 'ส่ง/อัปเดตแผงกดรับไฟล์ใหม่สำหรับลูกค้าในห้องนี้',
         defaultMemberPermissions: PermissionFlagsBits.Administrator.toString(),
       },
       {
@@ -375,6 +508,10 @@ async function onReady() {
     }
     await ensureSalesPanel().catch(console.error);
     await refreshAdminPanel().catch(console.error);
+    if (REDOWNLOAD_CHANNEL_ID) {
+      const ch = await client.channels.fetch(REDOWNLOAD_CHANNEL_ID).catch(() => null);
+      if (ch) await postRedownloadPanel(ch).catch(console.error);
+    }
     await backupOrders(bkkDayKey(), false).catch(console.error);
     scheduleMidnightSalesReport();
     sendLog('🟢 บอทออนไลน์');
@@ -1351,11 +1488,14 @@ async function completePayment(channel, order, by, actorUserId = null, autoFulfi
     const delRes = await deliverProduct(channel, order.userId, product);
     if (delRes.ok) {
       autoDelivered = true;
+      const deliveredProducts = [...new Set([...(Array.isArray(order.deliveredProducts) ? order.deliveredProducts : []), product.id])];
       updateOrder(order.id, {
         status: 'delivered',
         deliveredAt: order.deliveredAt ?? new Date().toISOString(),
         price: order.price ?? product.price,
+        deliveredProducts,
       });
+      order.deliveredProducts = deliveredProducts;
       await sendLog(`📦 ระบบอัตโนมัติ ส่ง ${product.label} ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
       const roleOk = await giveRoles(channel.guild, order.userId, product);
       if (roleOk !== null) {
@@ -1407,6 +1547,12 @@ client.on('interactionCreate', async (i) => {
     if (i.isChatInputCommand() && i.commandName === 'setup') {
       await postPanel(i.channel);
       return i.reply({ content: 'อัปเดตแผงแล้ว ✅', ephemeral: true });
+    }
+
+    // /setup-redownload -> โพสต์/อัปเดตแผงกดรับไฟล์ใหม่สำหรับลูกค้าในห้องนี้
+    if (i.isChatInputCommand() && i.commandName === 'setup-redownload') {
+      await postRedownloadPanel(i.channel);
+      return i.reply({ content: 'ส่ง/อัปเดตแผงรับไฟล์ใหม่ในห้องนี้แล้ว ✅', ephemeral: true });
     }
 
     // /sales -> ดูสรุปยอดขายรายวัน/รายเดือน (เฉพาะทีมงาน)
@@ -1793,6 +1939,37 @@ client.on('interactionCreate', async (i) => {
           return i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
         }
 
+        case 'redownload_open': {
+          const ownedIds = getOwnedProductIds(i.user.id);
+          if (ownedIds.length === 0) {
+            return i.reply({
+              content: '❌ ไม่พบประวัติการสั่งซื้อที่ยืนยันชำระเงินแล้วสำหรับบัญชีของคุณ\nหากคุณเคยซื้อแล้วแต่ไม่พบรายการ กรุณากดปุ่ม **Ticket** เพื่อให้ทีมงานตรวจสอบครับ',
+              ephemeral: true,
+            });
+          }
+          if (ownedIds.length === 1) {
+            const res = buildRedownloadReply(i.guild, ownedIds[0]);
+            if (res.ok) await sendLog(`🔄 <@${i.user.id}> กดรับไฟล์ใหม่: **${res.label}**`);
+            return i.reply(res.payload);
+          }
+          const menu = new StringSelectMenuBuilder()
+            .setCustomId('redownload_select')
+            .setPlaceholder('เลือกสินค้าที่คุณซื้อไปแล้ว')
+            .addOptions(ownedIds.slice(0, 25).map((id) => {
+              const p = PRODUCTS.find((x) => x.id === id);
+              return {
+                label: (p?.label ?? id).slice(0, 100),
+                value: id,
+                description: 'กดเพื่อรับลิงก์/ไฟล์สินค้านี้ (เห็นเฉพาะคุณ)',
+              };
+            }));
+          return i.reply({
+            content: `พบสินค้าที่คุณซื้อแล้วทั้งหมด **${ownedIds.length}** รายการ เลือกรายการที่ต้องการรับไฟล์ใหม่ 👇 (เห็นเฉพาะคุณ)`,
+            components: [new ActionRowBuilder().addComponents(menu)],
+            ephemeral: true,
+          });
+        }
+
         case 'close': {
           const ownerId = i.channel.topic?.split(':')[2];
           if (i.user.id !== ownerId && !isStaff(i.member)) {
@@ -1892,13 +2069,16 @@ client.on('interactionCreate', async (i) => {
       await i.deferUpdate();
       const r = await deliverProduct(i.channel, order.userId, product);
       if (!r.ok) return i.editReply({ content: `⚠️ ${r.reason}`, components: [productMenuRow(order)] });
-      if (order.status === 'paid') {
-        updateOrder(order.id, {
+      const deliveredProducts = [...new Set([...(Array.isArray(order.deliveredProducts) ? order.deliveredProducts : []), product.id])];
+      updateOrder(order.id, {
+        ...(order.status === 'paid' ? {
           status: 'delivered',
           deliveredAt: order.deliveredAt ?? new Date().toISOString(),
           price: order.price ?? (PRODUCTS.find((p) => p.id === order.productId)?.price ?? product.price),
-        });
-      }
+        } : {}),
+        deliveredProducts,
+      });
+      order.deliveredProducts = deliveredProducts;
       await sendLog(`📦 ${i.user.username} ส่ง ${product.label} ให้ <@${order.userId}> (ออเดอร์ #${order.id})`);
       const diff = product.id !== order.productId ? '\n(ต่างจากสินค้าที่ลูกค้าสั่ง)' : '';
       const roleOk = await giveRoles(i.guild, order.userId, product);
@@ -1910,6 +2090,21 @@ client.on('interactionCreate', async (i) => {
         content: `ส่ง **${product.label}** ให้ลูกค้าแล้ว ✅${diff}${roleMsg}\nเลือกส่งอันอื่นเพิ่มได้`,
         components: [productMenuRow(order)],
       });
+    }
+
+    // ลูกค้าเลือกสินค้าที่จะรับไฟล์ใหม่ -> ตรวจสิทธิ์ซ้ำฝั่งเซิร์ฟเวอร์ก่อนส่งแบบ ephemeral เท่านั้น
+    if (i.isStringSelectMenu() && i.customId === 'redownload_select') {
+      const selectedId = i.values[0];
+      const ownedIds = getOwnedProductIds(i.user.id);
+      if (!ownedIds.includes(selectedId)) {
+        return i.reply({
+          content: '❌ คุณไม่มีสิทธิ์รับไฟล์สินค้านี้ (ไม่พบประวัติการซื้อที่ยืนยันแล้วของคุณ)',
+          ephemeral: true,
+        });
+      }
+      const res = buildRedownloadReply(i.guild, selectedId);
+      if (res.ok) await sendLog(`🔄 <@${i.user.id}> กดรับไฟล์ใหม่: **${res.label}**`);
+      return i.reply(res.payload);
     }
 
     // เลือกสินค้า -> สร้างห้องออเดอร์
