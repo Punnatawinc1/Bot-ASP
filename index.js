@@ -56,15 +56,15 @@ const REQUIRE_SLIP_BUTTON = false;
 //   ไม่ใส่ หรือ { type: 'none' } = แอดมินส่งสินค้าเอง
 // ตัวอย่าง: { id: 'Fishing Orca', label: 'Fishing Orca', price: 239, delivery: { type: 'file', path: 'files/orca.zip' } },
 const PRODUCTS = [
-  { id: 'Fishing Orca', label: 'Fishing Orca', price: 239, roleId: '1586717381894475840' },
-  { id: 'Fishing Social', label: 'Fishing Social', price: 239, roleId: '1586716117861138542' },
-  { id: 'Fishing Wavevy', label: 'Fishing Wavevy', price: 239, roleId: '1586715688054169770' },
-  { id: 'Fishing Los Leopard', label: 'Fishing Los Leopard', price: 239, roleId: '1586716047182930022' },
-  { id: 'Fishing Hope Commu', label: 'Fishing Hope Commu', price: 239, roleId: '1586715981290541108' },
-  { id: 'Fishing Bit town', label: 'Fishing Bit town', price: 239, roleId: '1586715824666710176' },
-  { id: 'Fishing Last city', label: 'Fishing Last city', price: 259, roleId: '1586715914403979374' },
-  { id: 'Fishing Test Town', label: 'Fishing Test Town', price: 239, roleId: '1586716554668675242' },
-  { id: 'Newthings(GTA SAN)', label: 'Newthings(GTA SAN)', price: 249, roleId: '1586716851084460172' },
+  { id: 'Fishing Orca', label: 'Fishing Orca', price: 222, roleId: '1586717381894475840' },
+  { id: 'Fishing Social', label: 'Fishing Social', price: 222, roleId: '1586716117861138542' },
+  { id: 'Fishing Wavevy', label: 'Fishing Wavevy', price: 222, roleId: '1586715688054169770' },
+  { id: 'Fishing Los Leopard', label: 'Fishing Los Leopard', price: 222, roleId: '1586716047182930022' },
+  { id: 'Fishing Hope Commu', label: 'Fishing Hope Commu', price: 222, roleId: '1586715981290541108' },
+  { id: 'Fishing Bit town', label: 'Fishing Bit town', price: 222, roleId: '1586715824666710176' },
+  { id: 'Fishing Last city', label: 'Fishing Last city', price: 222, roleId: '1586715914403979374' },
+  { id: 'Fishing Test Town', label: 'Fishing Test Town', price: 222, roleId: '1586716554668675242' },
+  { id: 'Newthings(GTA SAN)', label: 'Newthings(GTA SAN)', price: 222, roleId: '1586716851084460172' },
 ];
 
 // ลิงก์/ไฟล์สินค้าเก็บแยกในไฟล์ delivery.json (ไม่ขึ้น GitHub) เพื่อไม่ให้ลิงก์หลุดจาก repo สาธารณะ
