@@ -33,6 +33,7 @@ const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
 const ADMIN_CONTROL_CHANNEL_ID = process.env.ADMIN_CONTROL_CHANNEL_ID || '1580469943487430666';
 const TRANSCRIPT_CHANNEL_ID = process.env.TRANSCRIPT_CHANNEL_ID || '1580470844285657214';
 const REDOWNLOAD_CHANNEL_ID = process.env.REDOWNLOAD_CHANNEL_ID || '';
+const ADMIN_ROLE_ID = process.env.ADMIN_ROLE_ID || '1566451722279452793';
 const DATA_DIR = process.env.DATA_DIR
   || (process.platform === 'linux' && fs.existsSync('/app/data') ? '/app/data' : __dirname);
 const dataPath = (name) => path.join(DATA_DIR, name);
@@ -350,6 +351,15 @@ function getOwnedProductIds(userId) {
     }
   }
   return [...owned];
+}
+
+const hasAllRedownloadAccess = (member) => Boolean(
+  member?.roles?.cache?.has(ADMIN_ROLE_ID)
+  || member?.permissions?.has(PermissionFlagsBits.Administrator),
+);
+
+function getAllRedownloadProductIds() {
+  return [...new Set([...PRODUCTS.map((p) => p.id), ...Object.keys(DELIVERY)])];
 }
 
 function buildRedownloadReply(guild, productId) {
@@ -1940,22 +1950,26 @@ client.on('interactionCreate', async (i) => {
         }
 
         case 'redownload_open': {
-          const ownedIds = getOwnedProductIds(i.user.id);
-          if (ownedIds.length === 0) {
+          const isAdmin = hasAllRedownloadAccess(i.member);
+          const allowedIds = isAdmin ? getAllRedownloadProductIds() : getOwnedProductIds(i.user.id);
+          if (!isAdmin && allowedIds.length === 0) {
             return i.reply({
               content: '❌ ไม่พบประวัติการสั่งซื้อที่ยืนยันชำระเงินแล้วสำหรับบัญชีของคุณ\nหากคุณเคยซื้อแล้วแต่ไม่พบรายการ กรุณากดปุ่ม **Ticket** เพื่อให้ทีมงานตรวจสอบครับ',
               ephemeral: true,
             });
           }
-          if (ownedIds.length === 1) {
-            const res = buildRedownloadReply(i.guild, ownedIds[0]);
+          if (allowedIds.length === 0) {
+            return i.reply({ content: '⚠️ ยังไม่มีรายการสินค้าในระบบ', ephemeral: true });
+          }
+          if (!isAdmin && allowedIds.length === 1) {
+            const res = buildRedownloadReply(i.guild, allowedIds[0]);
             if (res.ok) await sendLog(`🔄 <@${i.user.id}> กดรับไฟล์ใหม่: **${res.label}**`);
             return i.reply(res.payload);
           }
           const menu = new StringSelectMenuBuilder()
             .setCustomId('redownload_select')
-            .setPlaceholder('เลือกสินค้าที่คุณซื้อไปแล้ว')
-            .addOptions(ownedIds.slice(0, 25).map((id) => {
+            .setPlaceholder(isAdmin ? 'เลือกสินค้าที่ต้องการรับไฟล์/ลิงก์ (สิทธิ์ Admin)' : 'เลือกสินค้าที่คุณซื้อไปแล้ว')
+            .addOptions(allowedIds.slice(0, 25).map((id) => {
               const p = PRODUCTS.find((x) => x.id === id);
               return {
                 label: (p?.label ?? id).slice(0, 100),
@@ -1964,7 +1978,9 @@ client.on('interactionCreate', async (i) => {
               };
             }));
           return i.reply({
-            content: `พบสินค้าที่คุณซื้อแล้วทั้งหมด **${ownedIds.length}** รายการ เลือกรายการที่ต้องการรับไฟล์ใหม่ 👇 (เห็นเฉพาะคุณ)`,
+            content: isAdmin
+              ? `👑 **สิทธิ์ Admin** — เลือกสินค้าที่ต้องการรับไฟล์/ลิงก์ได้ทุกรายการ (**${allowedIds.length}** รายการ) 👇 (เห็นเฉพาะคุณ)`
+              : `พบสินค้าที่คุณซื้อแล้วทั้งหมด **${allowedIds.length}** รายการ เลือกรายการที่ต้องการรับไฟล์ใหม่ 👇 (เห็นเฉพาะคุณ)`,
             components: [new ActionRowBuilder().addComponents(menu)],
             ephemeral: true,
           });
@@ -2095,15 +2111,16 @@ client.on('interactionCreate', async (i) => {
     // ลูกค้าเลือกสินค้าที่จะรับไฟล์ใหม่ -> ตรวจสิทธิ์ซ้ำฝั่งเซิร์ฟเวอร์ก่อนส่งแบบ ephemeral เท่านั้น
     if (i.isStringSelectMenu() && i.customId === 'redownload_select') {
       const selectedId = i.values[0];
-      const ownedIds = getOwnedProductIds(i.user.id);
-      if (!ownedIds.includes(selectedId)) {
+      const isAdmin = hasAllRedownloadAccess(i.member);
+      const allowedIds = isAdmin ? getAllRedownloadProductIds() : getOwnedProductIds(i.user.id);
+      if (!allowedIds.includes(selectedId)) {
         return i.reply({
           content: '❌ คุณไม่มีสิทธิ์รับไฟล์สินค้านี้ (ไม่พบประวัติการซื้อที่ยืนยันแล้วของคุณ)',
           ephemeral: true,
         });
       }
       const res = buildRedownloadReply(i.guild, selectedId);
-      if (res.ok) await sendLog(`🔄 <@${i.user.id}> กดรับไฟล์ใหม่: **${res.label}**`);
+      if (res.ok) await sendLog(`🔄 <@${i.user.id}>${isAdmin ? ' (Admin)' : ''} กดรับไฟล์ใหม่: **${res.label}**`);
       return i.reply(res.payload);
     }
 
