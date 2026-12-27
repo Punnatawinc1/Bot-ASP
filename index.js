@@ -1075,7 +1075,7 @@ async function saveChannelTranscript(channel, closedBy) {
   }
 
   fs.mkdirSync(TRANSCRIPT_DIR, { recursive: true });
-  const asciiName = channel.name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  const asciiName = channel.name.replace(/[^a-zA-Z0-9_-]/g, '').replace(/^[-_]+|[-_]+$/g, '').slice(0, 32);
   const fileName = `transcript-${asciiName || channel.id.slice(-6)}-${bkkDayKey()}-${Date.now()}.html`;
   const filePath = path.join(TRANSCRIPT_DIR, fileName);
   fs.writeFileSync(filePath, html, 'utf8');
@@ -1128,12 +1128,17 @@ function mergeOrders(baseOrders, incomingOrders) {
     }
     const curRank = STATUS_RANK[cur.status] ?? 0;
     const incRank = STATUS_RANK[inc.status] ?? 0;
+    const mergedDelivered = [...new Set([
+      ...(Array.isArray(cur.deliveredProducts) ? cur.deliveredProducts : []),
+      ...(Array.isArray(inc.deliveredProducts) ? inc.deliveredProducts : []),
+    ])];
     const merged = {
       ...inc,
       ...cur,
       status: incRank > curRank ? inc.status : cur.status,
       price: cur.price ?? inc.price,
       deliveredAt: cur.deliveredAt ?? inc.deliveredAt,
+      ...(mergedDelivered.length > 0 ? { deliveredProducts: mergedDelivered } : {}),
       keySentAt: cur.keySentAt ?? inc.keySentAt,
       keySentBy: cur.keySentBy ?? inc.keySentBy,
       slipUrl: cur.slipUrl ?? inc.slipUrl,
@@ -1963,8 +1968,9 @@ client.on('interactionCreate', async (i) => {
           }
           if (!isAdmin && allowedIds.length === 1) {
             const res = buildRedownloadReply(i.guild, allowedIds[0]);
-            if (res.ok) await sendLog(`🔄 <@${i.user.id}> กดรับไฟล์ใหม่: **${res.label}**`);
-            return i.reply(res.payload);
+            await i.reply(res.payload);
+            if (res.ok) await sendLog(`🔄 <@${i.user.id}> กดรับไฟล์ใหม่: **${res.label}**`).catch(console.error);
+            return;
           }
           const menu = new StringSelectMenuBuilder()
             .setCustomId('redownload_select')
@@ -2120,8 +2126,9 @@ client.on('interactionCreate', async (i) => {
         });
       }
       const res = buildRedownloadReply(i.guild, selectedId);
-      if (res.ok) await sendLog(`🔄 <@${i.user.id}>${isAdmin ? ' (Admin)' : ''} กดรับไฟล์ใหม่: **${res.label}**`);
-      return i.reply(res.payload);
+      await i.reply(res.payload);
+      if (res.ok) await sendLog(`🔄 <@${i.user.id}>${isAdmin ? ' (Admin)' : ''} กดรับไฟล์ใหม่: **${res.label}**`).catch(console.error);
+      return;
     }
 
     // เลือกสินค้า -> สร้างห้องออเดอร์
