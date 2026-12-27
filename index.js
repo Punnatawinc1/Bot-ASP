@@ -56,15 +56,15 @@ const REQUIRE_SLIP_BUTTON = false;
 //   ไม่ใส่ หรือ { type: 'none' } = แอดมินส่งสินค้าเอง
 // ตัวอย่าง: { id: 'Fishing Orca', label: 'Fishing Orca', price: 239, delivery: { type: 'file', path: 'files/orca.zip' } },
 const PRODUCTS = [
-  { id: 'Fishing Orca', label: 'Fishing Orca', price: 239 },
-  { id: 'Fishing Social', label: 'Fishing Social', price: 239 },
-  { id: 'Fishing Wavevy', label: 'Fishing Wavevy', price: 239 },
-  { id: 'Fishing Los Leopard', label: 'Fishing Los Leopard', price: 239 },
-  { id: 'Fishing Hope Commu', label: 'Fishing Hope Commu', price: 239 },
-  { id: 'Fishing Bit town', label: 'Fishing Bit town', price: 239 },
-  { id: 'Fishing Last city', label: 'Fishing Last city', price: 259 },
-  { id: 'Fishing Test Town', label: 'Fishing Test Town', price: 239 },
-  { id: 'Newthings(GTA SAN)', label: 'Newthings(GTA SAN)', price: 249 },
+  { id: 'Fishing Orca', label: 'Fishing Orca', price: 239, roleId: '1586717381894475840' },
+  { id: 'Fishing Social', label: 'Fishing Social', price: 239, roleId: '1586716117861138542' },
+  { id: 'Fishing Wavevy', label: 'Fishing Wavevy', price: 239, roleId: '1586715688054169770' },
+  { id: 'Fishing Los Leopard', label: 'Fishing Los Leopard', price: 239, roleId: '1586716047182930022' },
+  { id: 'Fishing Hope Commu', label: 'Fishing Hope Commu', price: 239, roleId: '1586715981290541108' },
+  { id: 'Fishing Bit town', label: 'Fishing Bit town', price: 239, roleId: '1586715824666710176' },
+  { id: 'Fishing Last city', label: 'Fishing Last city', price: 259, roleId: '1586715914403979374' },
+  { id: 'Fishing Test Town', label: 'Fishing Test Town', price: 239, roleId: '1586716554668675242' },
+  { id: 'Newthings(GTA SAN)', label: 'Newthings(GTA SAN)', price: 249, roleId: '1586716851084460172' },
 ];
 
 // ลิงก์/ไฟล์สินค้าเก็บแยกในไฟล์ delivery.json (ไม่ขึ้น GitHub) เพื่อไม่ให้ลิงก์หลุดจาก repo สาธารณะ
@@ -313,7 +313,7 @@ function buildRedownloadPanel() {
         'กดปุ่มด้านล่างเพื่อรับลิงก์หรือไฟล์สินค้าที่ **คุณเคยสั่งซื้อและยืนยันชำระเงินแล้ว**',
         '',
         '🔒 **ระบบความปลอดภัย:**',
-        '• บอทจะตรวจสอบประวัติการซื้อของบัญชีคุณโดยอัตโนมัติ',
+        '• บอทจะตรวจสอบจากประวัติการซื้อและยศสินค้าของคุณโดยอัตโนมัติ',
         '• ส่งให้เฉพาะสินค้าที่คุณซื้อแล้วเท่านั้น (ไม่ส่งสินค้าอื่น)',
         '• ข้อความลิงก์จะขึ้นแบบ **เห็นเฉพาะคุณคนเดียว** เท่านั้น',
       ].join('\n'),
@@ -336,7 +336,7 @@ async function postRedownloadPanel(channel) {
   return old ? old.edit(payload) : channel.send(payload);
 }
 
-function getOwnedProductIds(userId) {
+function getOwnedProductIds(userId, member = null) {
   const owned = new Set();
   for (const o of loadOrders()) {
     if (o.userId !== userId || !PAID.includes(o.status)) continue;
@@ -348,6 +348,13 @@ function getOwnedProductIds(userId) {
     } else if (o.productId) {
       const resolved = resolveProductId(o.productId);
       if (resolved) owned.add(resolved);
+    }
+  }
+  if (member?.roles?.cache) {
+    for (const p of PRODUCTS) {
+      if (p.roleId && member.roles.cache.has(p.roleId)) {
+        owned.add(p.id);
+      }
     }
   }
   return [...owned];
@@ -1956,10 +1963,10 @@ client.on('interactionCreate', async (i) => {
 
         case 'redownload_open': {
           const isAdmin = hasAllRedownloadAccess(i.member);
-          const allowedIds = isAdmin ? getAllRedownloadProductIds() : getOwnedProductIds(i.user.id);
+          const allowedIds = isAdmin ? getAllRedownloadProductIds() : getOwnedProductIds(i.user.id, i.member);
           if (!isAdmin && allowedIds.length === 0) {
             return i.reply({
-              content: '❌ ไม่พบประวัติการสั่งซื้อที่ยืนยันชำระเงินแล้วสำหรับบัญชีของคุณ\nหากคุณเคยซื้อแล้วแต่ไม่พบรายการ กรุณากดปุ่ม **Ticket** เพื่อให้ทีมงานตรวจสอบครับ',
+              content: '❌ ไม่พบประวัติการสั่งซื้อหรือยศสินค้าสำหรับบัญชีของคุณ\nหากคุณเคยซื้อแล้วแต่ไม่พบรายการ กรุณากดปุ่ม **Ticket** เพื่อให้ทีมงานตรวจสอบครับ',
               ephemeral: true,
             });
           }
@@ -2118,7 +2125,7 @@ client.on('interactionCreate', async (i) => {
     if (i.isStringSelectMenu() && i.customId === 'redownload_select') {
       const selectedId = i.values[0];
       const isAdmin = hasAllRedownloadAccess(i.member);
-      const allowedIds = isAdmin ? getAllRedownloadProductIds() : getOwnedProductIds(i.user.id);
+      const allowedIds = isAdmin ? getAllRedownloadProductIds() : getOwnedProductIds(i.user.id, i.member);
       if (!allowedIds.includes(selectedId)) {
         return i.reply({
           content: '❌ คุณไม่มีสิทธิ์รับไฟล์สินค้านี้ (ไม่พบประวัติการซื้อที่ยืนยันแล้วของคุณ)',
