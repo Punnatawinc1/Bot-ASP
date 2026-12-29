@@ -9,6 +9,7 @@
 //   ADMIN_CONTROL_CHANNEL_ID= (ห้องแผงควบคุมแอดมิน จัดการสต็อกคีย์)
 //   TRANSCRIPT_CHANNEL_ID= (ห้องเก็บประวัติแชท/Transcript ก่อนปิดห้อง)
 //   REDOWNLOAD_CHANNEL_ID= (ไม่บังคับ: ห้องให้ลูกค้ากดรับไฟล์/ลิงก์สินค้าที่ซื้อไปแล้ว)
+//   RECEIVER_MATCH=    (ไม่บังคับ: คำค้นชื่อผู้รับบนสลิปสำหรับ OCR คั่นด้วย , เช่น ชื่อไทย,ชื่ออังกฤษ — ถ้าไม่ใส่จะใช้ชื่อจาก PROMPTPAY_NAME)
 //   วางไฟล์ logo.png ไว้โฟลเดอร์เดียวกับ index.js (โลโก้ร้านบนแผงเมนู)
 require('dotenv').config();
 const fs = require('fs');
@@ -18,9 +19,11 @@ const QRCode = require('qrcode');
 let jsQR = null;
 let jpegJs = null;
 let PNG = null;
+let createOcrWorker = null;
 try { jsQR = require('jsqr'); } catch {}
 try { jpegJs = require('jpeg-js'); } catch {}
 try { ({ PNG } = require('pngjs')); } catch {}
+try { ({ createWorker: createOcrWorker } = require('tesseract.js')); } catch {}
 const {
   Client, GatewayIntentBits, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   StringSelectMenuBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits,
@@ -30,7 +33,7 @@ const {
 } = require('discord.js');
 
 const { TOKEN, GUILD_ID, PANEL_CHANNEL_ID, CATEGORY_ID, STAFF_ROLE_ID,
-  PROMPTPAY_ID, PROMPTPAY_NAME, LOG_CHANNEL_ID, CUSTOMER_ROLE_ID } = process.env;
+  PROMPTPAY_ID, PROMPTPAY_NAME, RECEIVER_MATCH, LOG_CHANNEL_ID, CUSTOMER_ROLE_ID } = process.env;
 // ห้องที่รวมวิธีใช้งานเบื้องต้นและวิธีแก้ปัญหา (บอทแนบลิงก์ห้องนี้ให้ลูกค้าตอนส่งคีย์) เปลี่ยนได้ด้วยตัวแปร GUIDE_CHANNEL_ID
 const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
 const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
@@ -752,12 +755,13 @@ async function fetchBufferWithTimeout(url, timeoutMs = 10000) {
 
 async function verifySlipLocal(url) {
   if (!jsQR || (!jpegJs && !PNG)) {
-    return { ok: false, reason: 'unavailable', message: 'โมดูลอ่าน QR ยังไม่ได้ติดตั้ง' };
+    return { ok: false, reason: 'unavailable', message: 'โมดูลอ่าน QR ยังไม่ได้ติดตั้ง', imageBuffer: null };
   }
-  let buf = await fetchBufferWithTimeout(url);
+  const buf = await fetchBufferWithTimeout(url);
   if (!buf) {
-    return { ok: false, reason: 'fetch_failed', message: 'ไม่สามารถดาวน์โหลดรูปสลิปเพื่อตรวจสอบได้' };
+    return { ok: false, reason: 'fetch_failed', message: 'ไม่สามารถดาวน์โหลดรูปสลิปเพื่อตรวจสอบได้', imageBuffer: null };
   }
+  let usableBuf = buf;
   let img = decodeBufferToRgba(buf);
   if (!img && /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(url)) {
     try {
@@ -765,15 +769,21 @@ async function verifySlipLocal(url) {
       u.hostname = 'media.discordapp.net';
       u.searchParams.set('format', 'png');
       const pngBuf = await fetchBufferWithTimeout(u.toString());
-      if (pngBuf) img = decodeBufferToRgba(pngBuf);
+      if (pngBuf) {
+        const pngImg = decodeBufferToRgba(pngBuf);
+        if (pngImg) {
+          img = pngImg;
+          usableBuf = pngBuf;
+        }
+      }
     } catch {}
   }
   if (!img) {
-    return { ok: false, reason: 'decode_failed', message: 'ไม่สามารถอ่านรูปแบบไฟล์รูปสลิปนี้ได้' };
+    return { ok: false, reason: 'decode_failed', message: 'ไม่สามารถอ่านรูปแบบไฟล์รูปสลิปนี้ได้', imageBuffer: null };
   }
   const qrText = scanQrMultiPass(img);
   if (!qrText) {
-    return { ok: false, reason: 'no_qr', message: 'ไม่พบ QR Code บนรูปสลิป (รูปอาจเบลอหรือถูกตัดขอบ)' };
+    return { ok: false, reason: 'no_qr', message: 'ไม่พบ QR Code บนรูปสลิป (รูปอาจเบลอหรือถูกตัดขอบ)', imageBuffer: usableBuf };
   }
   const parsed = parseThaiSlipMiniQr(qrText);
   if (parsed.ok) {
@@ -781,7 +791,128 @@ async function verifySlipLocal(url) {
   } else {
     console.log(`[slip-local] rejected reason=${parsed.reason}`);
   }
-  return parsed;
+  return { ...parsed, imageBuffer: usableBuf };
+}
+
+// ====== OCR อ่านยอดเงินและชื่อผู้รับจากรูปสลิป (tesseract.js ฟรีในบอท — ใช้ช่วยคัดกรองเท่านั้น ยังต้องให้แอดมินเช็กเงินเข้าจริง) ======
+const OCR_CACHE_DIR = dataPath('ocr-cache');
+const OCR_IDLE_MS = 2 * 60 * 1000;
+let ocrWorker = null;
+let ocrIdleTimer = null;
+let ocrQueue = Promise.resolve();
+
+const normalizeOcrText = (str) => String(str || '').toLowerCase().replace(/\s+/g, '');
+
+function getReceiverKeywords() {
+  if (RECEIVER_MATCH?.trim()) {
+    return RECEIVER_MATCH.split(',').map((s) => s.trim()).filter((s) => s.length >= 2);
+  }
+  if (PROMPTPAY_NAME?.trim()) {
+    const cleaned = PROMPTPAY_NAME
+      .replace(/\b(mr|mrs|ms|miss)\.?\b/gi, ' ')
+      .replace(/(นางสาว|นาย|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.)/g, ' ')
+      .replace(/[()[\]{},.;:]/g, ' ');
+    return [...new Set(cleaned.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 3))];
+  }
+  return [];
+}
+
+function extractAmountsFromOcr(text) {
+  const src = String(text || '');
+  const found = [];
+  const decRegex = /\b(\d{1,3}(?:,\d{3})*|\d+)\s*\.\s*(\d{2})\b/g;
+  let m;
+  while ((m = decRegex.exec(src)) !== null) {
+    const val = Number(`${m[1].replace(/,/g, '')}.${m[2]}`);
+    if (Number.isFinite(val) && val > 0) found.push(val);
+  }
+  if (found.length === 0) {
+    const labelRegex = /(?:จำนวน(?:เงิน)?|ยอด(?:โอน|เงิน)?|amount|฿)\s*[:.]?\s*(\d{1,3}(?:,\d{3})*|\d+)|(\d{1,3}(?:,\d{3})*|\d+)\s*(?:บาท|thb|฿)/gi;
+    while ((m = labelRegex.exec(src)) !== null) {
+      const raw = (m[1] || m[2] || '').replace(/,/g, '');
+      const val = Number(raw);
+      if (Number.isFinite(val) && val > 0) found.push(val);
+    }
+  }
+  return [...new Set(found)];
+}
+
+async function resetOcrWorker() {
+  if (ocrIdleTimer) { clearTimeout(ocrIdleTimer); ocrIdleTimer = null; }
+  const w = ocrWorker;
+  ocrWorker = null;
+  if (w) await w.terminate().catch(() => {});
+}
+
+async function getOcrWorker() {
+  if (ocrWorker) return ocrWorker;
+  fs.mkdirSync(OCR_CACHE_DIR, { recursive: true });
+  ocrWorker = await createOcrWorker(['tha', 'eng'], 1, { cachePath: OCR_CACHE_DIR });
+  return ocrWorker;
+}
+
+function recognizeBufferText(buf, timeoutMs = 25000) {
+  const run = async () => {
+    if (ocrIdleTimer) { clearTimeout(ocrIdleTimer); ocrIdleTimer = null; }
+    let timer = null;
+    try {
+      const worker = await getOcrWorker();
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('OCR timeout')), timeoutMs);
+      });
+      const ret = await Promise.race([worker.recognize(buf), timeoutPromise]);
+      ocrIdleTimer = setTimeout(() => { resetOcrWorker().catch(() => {}); }, OCR_IDLE_MS);
+      return ret?.data?.text || '';
+    } catch (err) {
+      await resetOcrWorker();
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  const job = ocrQueue.then(run, run);
+  ocrQueue = job.catch(() => {});
+  return job;
+}
+
+async function ocrVerifySlip(buf, expectedPrice) {
+  if (!createOcrWorker) return { ok: false, reason: 'unavailable', message: 'โมดูล OCR (tesseract.js) ยังไม่ได้ติดตั้ง' };
+  if (!buf) return { ok: false, reason: 'no_buffer', message: 'ไม่พบไฟล์รูปสำหรับอ่าน OCR' };
+  try {
+    const text = await recognizeBufferText(buf);
+    const norm = normalizeOcrText(text);
+    const detectedAmounts = extractAmountsFromOcr(text);
+    const expected = Number(expectedPrice);
+    const matched = Number.isFinite(expected)
+      ? detectedAmounts.find((v) => Math.abs(v - expected) < 0.01)
+      : undefined;
+    const amountOk = !Number.isFinite(expected)
+      ? null
+      : matched !== undefined ? true
+        : detectedAmounts.length > 0 ? false : null;
+
+    const keywords = getReceiverKeywords();
+    let receiverOk = null;
+    let matchedReceiver = null;
+    if (keywords.length > 0) {
+      matchedReceiver = keywords.find((kw) => norm.includes(normalizeOcrText(kw))) || null;
+      receiverOk = Boolean(matchedReceiver);
+    }
+
+    console.log(`[slip-ocr] amountOk=${amountOk} receiverOk=${receiverOk} amounts=${detectedAmounts.join(',')}`);
+    return {
+      ok: true,
+      amountOk,
+      matchedAmount: matched ?? null,
+      detectedAmounts,
+      receiverOk,
+      matchedReceiver,
+      receiverKeywordsCount: keywords.length,
+    };
+  } catch (err) {
+    console.warn('[slip-ocr] failed:', err.message);
+    return { ok: false, reason: 'ocr_error', message: err.message };
+  }
 }
 
 const PAID = ['paid', 'delivered', 'done'];
@@ -1968,22 +2099,65 @@ client.on('interactionCreate', async (i) => {
             );
           }
 
-          // โหมดตรวจเองฟรี 100%: ตรวจ MiniQR + กันสลิปซ้ำเท่านั้น ให้แอดมินเช็กยอดเงินเข้าและกดยืนยันเสมอ
+          // อ่านยอดเงินและชื่อผู้รับเบื้องต้นด้วย OCR (tesseract.js ฟรีในบอท — ห้ามส่ง Auto เสมอ)
+          const ocr = local.imageBuffer ? await ocrVerifySlip(local.imageBuffer, product.price) : { ok: false, reason: 'no_buffer' };
+          const ocrLines = [];
+          const ocrMismatch = [];
+          if (ocr.ok) {
+            if (ocr.amountOk === true) {
+              ocrLines.push(`💰 ยอดเงินตรง: **${product.price} บาท** (อ่านจากภาพสลิป)`);
+            } else if (ocr.amountOk === false) {
+              const seen = ocr.detectedAmounts.map((n) => n.toLocaleString('th-TH', { minimumFractionDigits: 0, maximumFractionDigits: 2 })).join(', ');
+              ocrMismatch.push(`ยอดเงินไม่ตรง (อ่านได้: ${seen} บาท / ต้องชำระ: ${product.price} บาท)`);
+              ocrLines.push(`❌ ยอดเงินไม่ตรง (อ่านได้: ${seen} บาท / ต้องชำระ: ${product.price} บาท)`);
+            } else {
+              ocrLines.push(`⚠️ อ่านยอดเงินจากภาพไม่ชัดเจน (ต้องชำระ: ${product.price} บาท)`);
+            }
+            if (ocr.receiverOk === true) {
+              ocrLines.push(`👤 ชื่อผู้รับตรง: พบคำว่า \`${ocr.matchedReceiver}\``);
+            } else if (ocr.receiverOk === false) {
+              ocrMismatch.push('ไม่พบชื่อผู้รับที่ตรงกับร้านบนสลิป');
+              ocrLines.push('❌ ไม่พบชื่อผู้รับที่ตรงกับร้านบนสลิป');
+            }
+          } else if (ocr.reason !== 'unavailable') {
+            ocrLines.push(`⚠️ อ่าน OCR ไม่สำเร็จ (${ocr.message || ocr.reason})`);
+          }
+
+          const ocrText = ocrLines.length ? `\n${ocrLines.join('\n')}` : '';
+
+          // พบจุดไม่ตรงจาก OCR (ยอดเงินหรือชื่อผู้รับไม่ตรง) -> ยังไม่ล็อก slipRef เผื่อ OCR อ่านเพี้ยน แล้วเตือนสีแดงให้แอดมินตรวจ
+          if (ocrMismatch.length > 0) {
+            if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
+            const qrNote = local.ok ? ` (MiniQR: ${local.bankName} | Ref: ${local.transRef})` : ` (${local.message})`;
+            await logSlip(
+              order, product,
+              `⚠️ ตรวจสลิปเบื้องต้นพบจุดไม่ตรง${qrNote}${ocrText}\n🔎 รอแอดมินตรวจสอบยอดเงินเข้าจริง`,
+              0xed4245,
+            );
+            return i.channel.send(
+              `⚠️ ตรวจสลิปเบื้องต้นพบข้อควรระวัง: ${ocrMismatch.join(' • ')}\n🔎 ส่งให้แอดมินตรวจสอบแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+            );
+          }
+
+          // โหมดตรวจเองฟรี 100%: MiniQR ผ่าน + ไม่พบจุดไม่ตรงจาก OCR -> บันทึก ref กันซ้ำ และส่งให้แอดมินเช็กยอดเงินเข้าจริงเสมอ
           if (local.ok) {
             updateOrder(order.id, { slipRef: local.transRef });
             if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
+            const fullOcrPass = ocr.ok && ocr.amountOk === true && (ocr.receiverOk === true || ocr.receiverOk === null);
             await logSlip(
               order, product,
-              `✅ ตรวจ MiniQR สลิปผ่าน (${local.bankName} | Ref: ${local.transRef} | ไม่ซ้ำในระบบ) — รอแอดมินเช็กยอดเงินเข้า ${product.price} บาท แล้วกดยืนยัน`,
-              0x3498db,
+              `✅ ตรวจ MiniQR สลิปผ่าน (${local.bankName} | Ref: ${local.transRef} | ไม่ซ้ำในระบบ)${ocrText}\n🔎 รอแอดมินเช็กยอดเงินเข้าบัญชีจริง ${product.price} บาท แล้วกดยืนยัน`,
+              fullOcrPass ? 0x57f287 : 0xfee75c,
             );
             return i.channel.send(
-              `✅ ตรวจสลิปเบื้องต้นผ่านแล้ว (${local.bankName} • ไม่ซ้ำในระบบ) รอแอดมินเช็กยอดเงินเข้าและกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+              fullOcrPass
+                ? `✅ ตรวจสลิปเบื้องต้นผ่านแล้ว (${local.bankName} • ยอด ${product.price} บาท • ไม่ซ้ำในระบบ) รอแอดมินเช็กยอดเงินเข้าและกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`
+                : `✅ ตรวจสลิปเบื้องต้นผ่านแล้ว (${local.bankName} • ไม่ซ้ำในระบบ) รอแอดมินเช็กยอดเงินเข้าและกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
             );
           }
 
           if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return; // แอดมินยืนยันไปแล้ว
-          await logSlip(order, product, `⚠️ ${local.message} รอทีมงานตรวจ`, 0xfee75c);
+          await logSlip(order, product, `⚠️ ${local.message}${ocrText}\n🔎 รอทีมงานตรวจ`, 0xfee75c);
           return i.channel.send(
             `⚠️ ${local.message}\n🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
           );
