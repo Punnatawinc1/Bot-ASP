@@ -4,13 +4,11 @@
 //   PANEL_CHANNEL_ID=  (ห้องที่ให้บอทโพสต์/อัปเดตแผงเมนูอัตโนมัติ)
 //   CATEGORY_ID=       (ไม่บังคับ: หมวดที่สร้างห้องออเดอร์)
 //   STAFF_ROLE_ID=     (ไม่บังคับ: ยศทีมงาน)
-//   SLIPOK_API_KEY=, SLIPOK_BRANCH_ID=  (ไม่บังคับ: ตรวจสลิปอัตโนมัติด้วย SlipOK)
 //   LOG_CHANNEL_ID=    (ไม่บังคับ: ห้อง log ของทีมงาน บันทึกว่าใครยืนยัน/ส่งคีย์)
 //   SALES_CHANNEL_ID=  (ห้องสรุปยอดขายอัตโนมัติทุกเที่ยงคืน)
-//   ADMIN_CONTROL_CHANNEL_ID= (ห้องแผงควบคุมแอดมิน ปุ่มเปิด-ปิดโหมด Auto)
+//   ADMIN_CONTROL_CHANNEL_ID= (ห้องแผงควบคุมแอดมิน จัดการสต็อกคีย์)
 //   TRANSCRIPT_CHANNEL_ID= (ห้องเก็บประวัติแชท/Transcript ก่อนปิดห้อง)
 //   REDOWNLOAD_CHANNEL_ID= (ไม่บังคับ: ห้องให้ลูกค้ากดรับไฟล์/ลิงก์สินค้าที่ซื้อไปแล้ว)
-//   RECEIVER_MATCH=    (ไม่บังคับ: ข้อความที่ต้องเจอในข้อมูลผู้รับ เช่น เลขบัญชี 4 ตัวท้าย)
 //   วางไฟล์ logo.png ไว้โฟลเดอร์เดียวกับ index.js (โลโก้ร้านบนแผงเมนู)
 require('dotenv').config();
 const fs = require('fs');
@@ -32,7 +30,7 @@ const {
 } = require('discord.js');
 
 const { TOKEN, GUILD_ID, PANEL_CHANNEL_ID, CATEGORY_ID, STAFF_ROLE_ID,
-  SLIPOK_API_KEY, SLIPOK_BRANCH_ID, RECEIVER_MATCH, PROMPTPAY_ID, PROMPTPAY_NAME, LOG_CHANNEL_ID, CUSTOMER_ROLE_ID } = process.env;
+  PROMPTPAY_ID, PROMPTPAY_NAME, LOG_CHANNEL_ID, CUSTOMER_ROLE_ID } = process.env;
 // ห้องที่รวมวิธีใช้งานเบื้องต้นและวิธีแก้ปัญหา (บอทแนบลิงก์ห้องนี้ให้ลูกค้าตอนส่งคีย์) เปลี่ยนได้ด้วยตัวแปร GUIDE_CHANNEL_ID
 const GUIDE_CHANNEL_ID = process.env.GUIDE_CHANNEL_ID || '1566775273188237482';
 const SALES_CHANNEL_ID = process.env.SALES_CHANNEL_ID || '1580415812148142080';
@@ -52,8 +50,6 @@ const findQrFile = () => [DATA_DIR, __dirname]
 // ====== ตั้งค่าร้าน แก้ตรงนี้ ======
 const SHOP_NAME = 'ASP SHOP';
 const SHOP_DESC = 'ร้านค้า กดปุ่มด้านล่างได้เลย ';
-// true = ตรวจสลิปผ่านแล้วต้องรอแอดมินกดยืนยันก่อน บอทถึงจะส่งสินค้า
-const ADMIN_CONFIRM = true;
 // true = ลูกค้าต้องกดปุ่ม "ส่งสลิป" ก่อน บอทถึงจะตอบรูปที่ส่ง (กันบอทตอบรูปอื่นที่ไม่ใช่สลิป)
 const REQUIRE_SLIP_BUTTON = false;
 // ใส่ delivery ในสินค้าแต่ละชิ้น เพื่อให้บอทส่งไฟล์/ลิงก์ของสินค้านั้นตอนแอดมินกดยืนยัน
@@ -113,10 +109,9 @@ const saveMeta = (patch) => {
 const loadCounter = () => loadMeta().admin || 0;
 const saveCounter = (n) => saveMeta({ admin: n });
 
-// ====== โหมด Auto และสต็อกคีย์อัตโนมัติ ======
+// ====== สต็อกคีย์ ======
 const KEYS_DB = dataPath('keys.json');
 const LOW_STOCK_THRESHOLD = 3;
-const isAutoMode = () => loadMeta().autoMode === true;
 
 function loadKeys() {
   try {
@@ -227,9 +222,8 @@ async function postPanel(channel) {
   return old ? old.edit({ ...payload, attachments: [] }) : channel.send(payload);
 }
 
-// ====== แผงควบคุมแอดมิน (เปิด-ปิดโหมด Auto) ======
+// ====== แผงควบคุมแอดมิน (จัดการสต็อกคีย์) ======
 function buildAdminPanel() {
-  const auto = isAutoMode();
   const keys = loadKeys();
   const stockLines = PRODUCTS.map((p) => {
     const count = Array.isArray(keys[p.id]) ? keys[p.id].length : 0;
@@ -239,20 +233,14 @@ function buildAdminPanel() {
 
   return new EmbedBuilder()
     .setTitle('⚙️ แผงควบคุมร้านค้า (Admin)')
-    .setColor(auto ? 0x57f287 : 0x5865f2)
+    .setColor(0x5865f2)
     .addFields(
-      {
-        name: '🤖 โหมด Auto',
-        value: auto
-          ? '🟢 **เปิดใช้งาน** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
-          : '⚪ **ปิดอยู่** (โหมดแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
-      },
       {
         name: '📦 สต็อกคีย์คงเหลือ',
         value: (stockLines || 'ไม่มีสินค้าในระบบ').slice(0, 1024),
       },
     )
-    .setFooter({ text: 'กดปุ่มด้านล่างเพื่อสลับโหมดหรือเติมคีย์' })
+    .setFooter({ text: 'กดปุ่มด้านล่างเพื่อเติมคีย์หรือรีเฟรชสต็อก' })
     .setTimestamp();
 }
 
@@ -273,31 +261,23 @@ function buildStockAddModal(productId, label) {
     );
 }
 
-const adminControlRow = () => {
-  const auto = isAutoMode();
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('toggle_auto')
-      .setLabel(auto ? 'ปิดโหมด Auto' : 'เปิดโหมด Auto')
-      .setEmoji(auto ? '🛑' : '🤖')
-      .setStyle(auto ? ButtonStyle.Danger : ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId('admin_add_stock')
-      .setLabel('เติมคีย์')
-      .setEmoji('➕')
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId('admin_refresh_panel')
-      .setLabel('รีเฟรชสถานะ')
-      .setEmoji('🔄')
-      .setStyle(ButtonStyle.Secondary),
-  );
-};
+const adminControlRow = () => new ActionRowBuilder().addComponents(
+  new ButtonBuilder()
+    .setCustomId('admin_add_stock')
+    .setLabel('เติมคีย์')
+    .setEmoji('➕')
+    .setStyle(ButtonStyle.Primary),
+  new ButtonBuilder()
+    .setCustomId('admin_refresh_panel')
+    .setLabel('รีเฟรชสถานะ')
+    .setEmoji('🔄')
+    .setStyle(ButtonStyle.Secondary),
+);
 
 async function postAdminPanel(channel) {
   const payload = { embeds: [buildAdminPanel()], components: [adminControlRow()] };
   const msgs = await channel.messages.fetch({ limit: 20 });
-  const old = msgs.find((m) => m.author.id === client.user.id && m.components?.some((r) => r.components?.some((c) => c.customId === 'toggle_auto')));
+  const old = msgs.find((m) => m.author.id === client.user.id && m.components?.some((r) => r.components?.some((c) => c.customId === 'admin_add_stock' || c.customId === 'toggle_auto')));
   return old ? old.edit(payload) : channel.send(payload);
 }
 
@@ -802,21 +782,6 @@ async function verifySlipLocal(url) {
     console.log(`[slip-local] rejected reason=${parsed.reason}`);
   }
   return parsed;
-}
-
-// ส่งรูปสลิปไปตรวจกับ SlipOK (ส่งยอดไปด้วย และเปิด log เพื่อกันสลิปซ้ำ)
-async function verifySlip(url, amount) {
-  const img = await fetch(url);
-  const form = new FormData();
-  form.append('files', new Blob([Buffer.from(await img.arrayBuffer())]), 'slip.png');
-  form.append('amount', String(amount));
-  form.append('log', 'true');
-  const res = await fetch(`https://api.slipok.com/api/line/apikey/${SLIPOK_BRANCH_ID}`, {
-    method: 'POST', headers: { 'x-authorization': SLIPOK_API_KEY }, body: form,
-  });
-  const json = await res.json().catch(() => ({}));
-  console.log('SlipOK response:', JSON.stringify(json));
-  return { ok: res.ok && json.success === true, json };
 }
 
 const PAID = ['paid', 'delivered', 'done'];
@@ -2003,60 +1968,7 @@ client.on('interactionCreate', async (i) => {
             );
           }
 
-          let failReason = null;
-          let slipOkDefinitiveReject = false;
-          if (SLIPOK_API_KEY && SLIPOK_BRANCH_ID) {
-            try {
-              const { ok, json } = await verifySlip(order.slipUrl, product.price);
-              const d = json.data ?? {};
-              const dup = d.transRef && loadOrders().some((o) => o.slipRef === d.transRef && o.id !== order.id);
-              const amountOk = d.amount === undefined || Number(d.amount) === product.price;
-              const receiverOk = !RECEIVER_MATCH || JSON.stringify(d).includes(RECEIVER_MATCH);
-              if (ok && !dup && amountOk && receiverOk) {
-                if (ADMIN_CONFIRM && !isAutoMode()) {
-                  updateOrder(order.id, { slipRef: d.transRef ?? null });
-                  if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return; // แอดมินยืนยันไปแล้วระหว่างรอตรวจ
-                  await logSlip(order, product, '✅ SlipOK ตรวจผ่าน (ยอดตรง ไม่ซ้ำ) รอแอดมินกดยืนยัน', 0x57f287);
-                  return i.channel.send(`✅ ตรวจสลิปผ่านแล้ว รอแอดมินกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`);
-                }
-                updateOrder(order.id, { slipRef: d.transRef ?? null });
-                if (isPaidNow(order.id)) return; // แอดมินยืนยันไปแล้ว ไม่ต้องยืนยันซ้ำ
-                updateOrder(order.id, { status: 'paid' });
-                await logSlip(order, product, '✅ SlipOK ตรวจผ่าน ยืนยันและส่งสินค้าอัตโนมัติ', 0x57f287);
-                return completePayment(i.channel, order, 'ตรวจสลิปอัตโนมัติ (โหมด Auto)', client.user.id, true);
-              }
-              slipOkDefinitiveReject = Boolean(dup || !amountOk || !receiverOk);
-              failReason = dup ? 'สลิปนี้เคยถูกใช้แล้ว'
-                : !amountOk ? 'ยอดเงินไม่ตรงกับราคาสินค้า'
-                  : !receiverOk ? 'บัญชีผู้รับไม่ตรงกับร้าน'
-                    : (json.message ?? 'ตรวจสลิปไม่ผ่าน');
-            } catch (err) {
-              console.error(err);
-              failReason = 'ระบบตรวจสลิปขัดข้อง';
-            }
-
-            // SlipOK ไม่ผ่าน/หมดโควต้า (ไม่ใช่กรณีสลิปซ้ำ/ยอดผิด/ผู้รับผิด) แต่ตัวอ่าน MiniQR ในบอทอ่านได้ -> บันทึก ref กันซ้ำ และส่งให้แอดมินตรวจยอดเงินเข้าเท่านั้น (ห้ามส่ง Auto)
-            if (local.ok && !slipOkDefinitiveReject) {
-              updateOrder(order.id, { slipRef: local.transRef });
-              if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
-              await logSlip(
-                order, product,
-                `✅ ตรวจ MiniQR สลิปผ่าน (${local.bankName} | Ref: ${local.transRef} | ไม่ซ้ำในระบบ)\n⚠️ SlipOK ไม่พร้อมใช้งาน (${failReason}) — รอแอดมินเช็กยอดเงินเข้า ${product.price} บาท แล้วกดยืนยัน`,
-                0xfee75c,
-              );
-              return i.channel.send(
-                `✅ ตรวจสลิปเบื้องต้นผ่านแล้ว (${local.bankName} • ไม่ซ้ำในระบบ)\n🔎 รอแอดมินเช็กยอดเงินเข้าและกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
-              );
-            }
-
-            if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return; // แอดมินยืนยันไปแล้ว
-            await logSlip(order, product, `⚠️ ${failReason} รอทีมงานตรวจ`, 0xed4245);
-            return i.channel.send(
-              `⚠️ ${failReason}\n🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
-            );
-          }
-
-          // โหมดตรวจเองฟรี 100% (ไม่ได้ตั้ง SlipOK): ตรวจ MiniQR + กันซ้ำเท่านั้น ห้ามส่ง Auto ให้แอดมินเช็กยอดเงินเข้าและกดยืนยันเสมอ
+          // โหมดตรวจเองฟรี 100%: ตรวจ MiniQR + กันสลิปซ้ำเท่านั้น ให้แอดมินเช็กยอดเงินเข้าและกดยืนยันเสมอ
           if (local.ok) {
             updateOrder(order.id, { slipRef: local.transRef });
             if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
@@ -2174,14 +2086,8 @@ client.on('interactionCreate', async (i) => {
 
         case 'toggle_auto': {
           if (!isStaff(i.member)) return i.reply({ content: 'เฉพาะทีมงานเท่านั้น', ephemeral: true });
-          const next = !isAutoMode();
-          saveMeta({ autoMode: next });
-          await i.update({ embeds: [buildAdminPanel()], components: [adminControlRow()] });
-          await sendLog(`${next ? '🤖' : '👤'} ${i.user.username} ${next ? 'เปิดโหมด Auto' : 'ปิดโหมด Auto (กลับเป็นโหมดแอดมินปกติ)'}`);
-          return i.followUp({
-            content: next
-              ? '🤖 **เปิดโหมด Auto แล้ว!** (สลิปผ่าน → ส่งสินค้า + ให้ยศ + ส่งคีย์อัตโนมัติ)'
-              : '👤 **ปิดโหมด Auto แล้ว!** (กลับเป็นระบบแอดมินปกติ — แอดมินกดยืนยันและส่งของเอง)',
+          return i.reply({
+            content: 'โหมด Auto ถูกยกเลิกแล้ว (ใช้ระบบแอดมินตรวจยอดและกดยืนยันปกติ)',
             ephemeral: true,
           });
         }
