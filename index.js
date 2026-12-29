@@ -17,6 +17,12 @@ const fs = require('fs');
 const path = require('path');
 const generatePayload = require('promptpay-qr');
 const QRCode = require('qrcode');
+let jsQR = null;
+let jpegJs = null;
+let PNG = null;
+try { jsQR = require('jsqr'); } catch {}
+try { jpegJs = require('jpeg-js'); } catch {}
+try { ({ PNG } = require('pngjs')); } catch {}
 const {
   Client, GatewayIntentBits, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   StringSelectMenuBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits,
@@ -598,6 +604,205 @@ function updateOrder(id, patch) {
 const closeRow = () => new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId('close').setLabel('ปิดห้อง').setEmoji('🔒').setStyle(ButtonStyle.Danger),
 );
+
+// ====== ตรวจ MiniQR สลิปธนาคารไทยในบอทเอง (ฟรี 100% — เช็กสลิปจริง + ธนาคาร + เลขอ้างอิง + กันสลิปซ้ำ) ======
+const THAI_BANKS = {
+  '002': 'ธนาคารกรุงเทพ (BBL)',
+  '004': 'ธนาคารกสิกรไทย (KBANK)',
+  '006': 'ธนาคารกรุงไทย (KTB)',
+  '011': 'ธนาคารทหารไทยธนชาต (ttb)',
+  '014': 'ธนาคารไทยพาณิชย์ (SCB)',
+  '017': 'ซิตี้แบงก์ (CITI)',
+  '020': 'สแตนดาร์ดชาร์เตอร์ด (SCBT)',
+  '022': 'ธนาคารซีไอเอ็มบี ไทย (CIMB)',
+  '024': 'ธนาคารยูโอบี (UOB)',
+  '025': 'ธนาคารกรุงศรีอยุธยา (BAY)',
+  '030': 'ธนาคารออมสิน (GSB)',
+  '033': 'ธนาคารอาคารสงเคราะห์ (GHB)',
+  '034': 'ธ.ก.ส. (BAAC)',
+  '066': 'ธนาคารอิสลามแห่งประเทศไทย (ISBT)',
+  '067': 'ธนาคารทิสโก้ (TISCO)',
+  '069': 'ธนาคารเกียรตินาคินภัทร (KKP)',
+  '070': 'ธนาคารไอซีบีซี ไทย (ICBC)',
+  '071': 'ธนาคารไทยเครดิต (TCRB)',
+  '073': 'ธนาคารแลนด์ แอนด์ เฮ้าส์ (LHB)',
+};
+
+function crc16Ccitt(str) {
+  let crc = 0xffff;
+  for (let i = 0; i < str.length; i += 1) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xffff) : ((crc << 1) & 0xffff);
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function parseEmvTlv(str) {
+  const tags = {};
+  let i = 0;
+  while (i < str.length) {
+    if (i + 4 > str.length) return { ok: false, tags };
+    const tag = str.slice(i, i + 2);
+    const lenStr = str.slice(i + 2, i + 4);
+    if (!/^\d{2}$/.test(lenStr)) return { ok: false, tags };
+    const len = Number(lenStr);
+    const start = i + 4;
+    const end = start + len;
+    if (end > str.length) return { ok: false, tags };
+    tags[tag] = str.slice(start, end);
+    i = end;
+  }
+  return { ok: Object.keys(tags).length > 0, tags };
+}
+
+function parseThaiSlipMiniQr(payload) {
+  const trimmed = String(payload || '').trim();
+  if (!trimmed) return { ok: false, reason: 'not_bank_slip', message: 'ไม่พบข้อมูลใน QR Code' };
+
+  const top = parseEmvTlv(trimmed);
+  if (!top.ok) return { ok: false, reason: 'not_bank_slip', message: 'QR ในรูปไม่ใช่สลิปโอนเงินธนาคารไทย' };
+  if (top.tags['00'] === '01') {
+    return { ok: false, reason: 'promptpay_qr', message: 'นี่เป็น QR สำหรับชำระเงิน ไม่ใช่สลิปโอนเงิน' };
+  }
+  if (top.tags['91']) {
+    const expected = crc16Ccitt(trimmed.slice(0, -4));
+    if (expected !== top.tags['91'].toUpperCase()) {
+      return { ok: false, reason: 'bad_crc', message: 'ข้อมูล QR บนสลิปไม่ถูกต้อง (CRC ไม่ผ่าน)' };
+    }
+  }
+  if (!top.tags['00']) {
+    return { ok: false, reason: 'not_bank_slip', message: 'QR ในรูปไม่ใช่สลิปโอนเงินธนาคารไทย' };
+  }
+  const sub = parseEmvTlv(top.tags['00']);
+  const bankCode = sub.ok ? sub.tags['01'] : null;
+  const transRef = sub.ok ? sub.tags['02'] : null;
+  if (!bankCode || !/^\d{3}$/.test(bankCode) || !transRef || transRef.length < 6) {
+    return { ok: false, reason: 'not_bank_slip', message: 'QR ในรูปไม่ใช่สลิปโอนเงินธนาคารไทย' };
+  }
+  return {
+    ok: true,
+    bankCode,
+    bankName: THAI_BANKS[bankCode] || `รหัสธนาคาร ${bankCode}`,
+    transRef,
+    countryCode: top.tags['51'] || 'TH',
+    raw: trimmed,
+  };
+}
+
+function decodeBufferToRgba(buf) {
+  if (!buf || buf.length < 8) return null;
+  try {
+    if (PNG && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      const parsed = PNG.sync.read(buf);
+      return { width: parsed.width, height: parsed.height, data: new Uint8ClampedArray(parsed.data) };
+    }
+    if (jpegJs && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      const decoded = jpegJs.decode(buf, { useTArray: true, maxMemoryUsageInMB: 256 });
+      return { width: decoded.width, height: decoded.height, data: new Uint8ClampedArray(decoded.data) };
+    }
+  } catch (err) {
+    console.warn('[slip-local] decode failed:', err.message);
+  }
+  return null;
+}
+
+function cropRgba(img, x, y, w, h) {
+  const cx = Math.max(0, Math.floor(x));
+  const cy = Math.max(0, Math.floor(y));
+  const cw = Math.min(img.width - cx, Math.floor(w));
+  const ch = Math.min(img.height - cy, Math.floor(h));
+  if (cw <= 0 || ch <= 0) return null;
+  const out = new Uint8ClampedArray(cw * ch * 4);
+  for (let row = 0; row < ch; row += 1) {
+    const srcStart = ((cy + row) * img.width + cx) * 4;
+    out.set(img.data.subarray(srcStart, srcStart + cw * 4), row * cw * 4);
+  }
+  return { width: cw, height: ch, data: out };
+}
+
+function downscaleRgba2x(img) {
+  const nw = Math.floor(img.width / 2);
+  const nh = Math.floor(img.height / 2);
+  if (nw <= 0 || nh <= 0) return null;
+  const out = new Uint8ClampedArray(nw * nh * 4);
+  for (let y = 0; y < nh; y += 1) {
+    for (let x = 0; x < nw; x += 1) {
+      const di = (y * nw + x) * 4;
+      const si = ((y * 2) * img.width + (x * 2)) * 4;
+      out[di] = img.data[si];
+      out[di + 1] = img.data[si + 1];
+      out[di + 2] = img.data[si + 2];
+      out[di + 3] = img.data[si + 3];
+    }
+  }
+  return { width: nw, height: nh, data: out };
+}
+
+function scanQrMultiPass(img) {
+  if (!img || !jsQR) return null;
+  const candidates = [
+    img,
+    cropRgba(img, 0, img.height * 0.45, img.width, img.height * 0.55),
+    cropRgba(img, img.width * 0.4, img.height * 0.45, img.width * 0.6, img.height * 0.55),
+    img.width > 900 ? downscaleRgba2x(img) : null,
+  ].filter(Boolean);
+
+  for (const c of candidates) {
+    const hit = jsQR(c.data, c.width, c.height, { inversionAttempts: 'attemptBoth' });
+    if (hit?.data) return hit.data;
+  }
+  return null;
+}
+
+async function fetchBufferWithTimeout(url, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifySlipLocal(url) {
+  if (!jsQR || (!jpegJs && !PNG)) {
+    return { ok: false, reason: 'unavailable', message: 'โมดูลอ่าน QR ยังไม่ได้ติดตั้ง' };
+  }
+  let buf = await fetchBufferWithTimeout(url);
+  if (!buf) {
+    return { ok: false, reason: 'fetch_failed', message: 'ไม่สามารถดาวน์โหลดรูปสลิปเพื่อตรวจสอบได้' };
+  }
+  let img = decodeBufferToRgba(buf);
+  if (!img && /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(url)) {
+    try {
+      const u = new URL(url);
+      u.hostname = 'media.discordapp.net';
+      u.searchParams.set('format', 'png');
+      const pngBuf = await fetchBufferWithTimeout(u.toString());
+      if (pngBuf) img = decodeBufferToRgba(pngBuf);
+    } catch {}
+  }
+  if (!img) {
+    return { ok: false, reason: 'decode_failed', message: 'ไม่สามารถอ่านรูปแบบไฟล์รูปสลิปนี้ได้' };
+  }
+  const qrText = scanQrMultiPass(img);
+  if (!qrText) {
+    return { ok: false, reason: 'no_qr', message: 'ไม่พบ QR Code บนรูปสลิป (รูปอาจเบลอหรือถูกตัดขอบ)' };
+  }
+  const parsed = parseThaiSlipMiniQr(qrText);
+  if (parsed.ok) {
+    console.log(`[slip-local] ok bank=${parsed.bankCode} ref=${parsed.transRef}`);
+  } else {
+    console.log(`[slip-local] rejected reason=${parsed.reason}`);
+  }
+  return parsed;
+}
 
 // ส่งรูปสลิปไปตรวจกับ SlipOK (ส่งยอดไปด้วย และเปิด log เพื่อกันสลิปซ้ำ)
 async function verifySlip(url, amount) {
@@ -1776,7 +1981,30 @@ client.on('interactionCreate', async (i) => {
           await i.deferUpdate();
           await i.message.edit({ components: [] });
 
+          const local = await verifySlipLocal(order.slipUrl);
+          if (local.ok) {
+            const dupOrder = loadOrders().find((o) => o.slipRef === local.transRef && o.id !== order.id && o.status !== 'cancelled');
+            if (dupOrder) {
+              if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
+              await logSlip(
+                order, product,
+                `⚠️ สลิปนี้เคยถูกใช้แล้วในออเดอร์ #${dupOrder.id} (ตรวจจาก MiniQR: ${local.bankName} | Ref: ${local.transRef}) รอทีมงานตรวจ`,
+                0xed4245,
+              );
+              return i.channel.send(
+                `⚠️ สลิปนี้เคยถูกใช้แล้ว\n🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+              );
+            }
+          } else if (local.reason === 'promptpay_qr' || local.reason === 'not_bank_slip' || local.reason === 'bad_crc') {
+            if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
+            await logSlip(order, product, `⚠️ ${local.message} รอทีมงานตรวจ`, 0xed4245);
+            return i.channel.send(
+              `⚠️ ${local.message}\n🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+            );
+          }
+
           let failReason = null;
+          let slipOkDefinitiveReject = false;
           if (SLIPOK_API_KEY && SLIPOK_BRANCH_ID) {
             try {
               const { ok, json } = await verifySlip(order.slipUrl, product.price);
@@ -1797,6 +2025,7 @@ client.on('interactionCreate', async (i) => {
                 await logSlip(order, product, '✅ SlipOK ตรวจผ่าน ยืนยันและส่งสินค้าอัตโนมัติ', 0x57f287);
                 return completePayment(i.channel, order, 'ตรวจสลิปอัตโนมัติ (โหมด Auto)', client.user.id, true);
               }
+              slipOkDefinitiveReject = Boolean(dup || !amountOk || !receiverOk);
               failReason = dup ? 'สลิปนี้เคยถูกใช้แล้ว'
                 : !amountOk ? 'ยอดเงินไม่ตรงกับราคาสินค้า'
                   : !receiverOk ? 'บัญชีผู้รับไม่ตรงกับร้าน'
@@ -1805,17 +2034,46 @@ client.on('interactionCreate', async (i) => {
               console.error(err);
               failReason = 'ระบบตรวจสลิปขัดข้อง';
             }
+
+            // SlipOK ไม่ผ่าน/หมดโควต้า (ไม่ใช่กรณีสลิปซ้ำ/ยอดผิด/ผู้รับผิด) แต่ตัวอ่าน MiniQR ในบอทอ่านได้ -> บันทึก ref กันซ้ำ และส่งให้แอดมินตรวจยอดเงินเข้าเท่านั้น (ห้ามส่ง Auto)
+            if (local.ok && !slipOkDefinitiveReject) {
+              updateOrder(order.id, { slipRef: local.transRef });
+              if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
+              await logSlip(
+                order, product,
+                `✅ ตรวจ MiniQR สลิปผ่าน (${local.bankName} | Ref: ${local.transRef} | ไม่ซ้ำในระบบ)\n⚠️ SlipOK ไม่พร้อมใช้งาน (${failReason}) — รอแอดมินเช็กยอดเงินเข้า ${product.price} บาท แล้วกดยืนยัน`,
+                0xfee75c,
+              );
+              return i.channel.send(
+                `✅ ตรวจสลิปเบื้องต้นผ่านแล้ว (${local.bankName} • ไม่ซ้ำในระบบ)\n🔎 รอแอดมินเช็กยอดเงินเข้าและกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+              );
+            }
+
+            if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return; // แอดมินยืนยันไปแล้ว
+            await logSlip(order, product, `⚠️ ${failReason} รอทีมงานตรวจ`, 0xed4245);
+            return i.channel.send(
+              `⚠️ ${failReason}\n🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+            );
           }
 
-          // ไม่ได้เปิดตรวจอัตโนมัติ หรือตรวจไม่ผ่าน -> ส่งให้ทีมงานตรวจ
+          // โหมดตรวจเองฟรี 100% (ไม่ได้ตั้ง SlipOK): ตรวจ MiniQR + กันซ้ำเท่านั้น ห้ามส่ง Auto ให้แอดมินเช็กยอดเงินเข้าและกดยืนยันเสมอ
+          if (local.ok) {
+            updateOrder(order.id, { slipRef: local.transRef });
+            if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return;
+            await logSlip(
+              order, product,
+              `✅ ตรวจ MiniQR สลิปผ่าน (${local.bankName} | Ref: ${local.transRef} | ไม่ซ้ำในระบบ) — รอแอดมินเช็กยอดเงินเข้า ${product.price} บาท แล้วกดยืนยัน`,
+              0x3498db,
+            );
+            return i.channel.send(
+              `✅ ตรวจสลิปเบื้องต้นผ่านแล้ว (${local.bankName} • ไม่ซ้ำในระบบ) รอแอดมินเช็กยอดเงินเข้าและกดยืนยัน ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+            );
+          }
+
           if (!updateOrderUnlessPaid(order.id, { status: 'review' })) return; // แอดมินยืนยันไปแล้ว
-          await logSlip(
-            order, product,
-            failReason ? `⚠️ ${failReason} รอทีมงานตรวจ` : '🔎 ไม่ได้เปิดตรวจอัตโนมัติ รอทีมงานตรวจ',
-            failReason ? 0xed4245 : 0xfee75c,
-          );
+          await logSlip(order, product, `⚠️ ${local.message} รอทีมงานตรวจ`, 0xfee75c);
           return i.channel.send(
-            `${failReason ? `⚠️ ${failReason}\n` : ''}🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
+            `⚠️ ${local.message}\n🔎 ส่งสลิปให้ทีมงานตรวจแล้ว ${STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : ''}`,
           );
         }
 
